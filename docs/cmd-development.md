@@ -8,7 +8,7 @@
 
 | 部分 | 职责 | 建议目录 |
 |---|---|---|
-| Python 工具 | LangChain工具声明、提案参数校验与结果续行 | `python/ragent/tools/` |
+| Python 工具 | LangChain工具声明、提案参数校验与结果续行 | `python/ragent/tasks.py` |
 | C 执行器 | 权限落实、实际执行、超时与输出限制、子进程回收 | `src/executor/` |
 | C 公共接口 | 输入输出、所有权与失败方式声明 | `include/executor/` |
 | 测试 | 执行器及 Agent 闭环验证 | `tests/executor/`、`tests/agent/` |

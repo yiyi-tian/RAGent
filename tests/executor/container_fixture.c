@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "executor/container.h"
 #include "protocol/protocol.h"
-#include "executor/network.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,7 +18,7 @@ static void stop(int number)
 
 int main(int argc, char **argv)
 {
-    if ((argc != 4 && argc != 5) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    if (argc != 4 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         return 2;
     }
     int root = open(argv[1], O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -38,32 +37,8 @@ int main(int argc, char **argv)
         close(root);
         return 2;
     }
-    CommandAuthorization authorization;
-    authorization_init(&authorization);
-    if (argc == 5) {
-        json_object *grants = json_parse_object((const unsigned char *)argv[4], strlen(argv[4]));
-        if (grants == NULL) {
-            return 2;
-        }
-        json_object *network = json_object_object_get(grants, "network");
-        json_object *environment = json_object_object_get(grants, "environment");
-        if (network != NULL) {
-            json_object_put(authorization.network);
-            authorization.network = json_object_get(network);
-        }
-        if (environment != NULL) {
-            json_object_put(authorization.environment);
-            authorization.environment = json_object_get(environment);
-        }
-        json_object_put(grants);
-        if (json_object_array_length(authorization.network) > 0
-            && !network_resolve_image(argv[3], authorization.gateway_image, &cancelled)) {
-            return 2;
-        }
-    }
     int status = container_command(
-        argv[2], root, ".", argv[3], NULL, &authorization, NULL, NULL, &cancelled, outcome);
-    authorization_destroy(&authorization);
+        argv[2], root, ".", argv[3], NULL, 0, NULL, NULL, &cancelled, outcome);
     json_object *result = json_object_new_object();
     json_object_object_add(result, "status", json_object_new_int(status));
     json_object_object_add(result, "invoked", json_object_new_boolean(outcome->invoked));

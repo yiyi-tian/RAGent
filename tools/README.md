@@ -1,7 +1,6 @@
 # 开发与验证工具
 
-正常部署只需要根目录的[README](../README.md)和`scripts/start.sh`，无需运行本目录的
-性能或评测工具。自动化回归统一使用`ctest --test-dir build --output-on-failure`，
+正常部署流程见根目录的[README](../README.md)，无需运行本目录的性能或评测工具。自动化回归统一使用`ctest --test-dir build --output-on-failure`，
 覆盖范围见[验证说明](../docs/testing.md)。
 
 ## 保留范围
@@ -11,7 +10,12 @@
 - 不提交原始模型回答、向量缓存、快照、预算账本、运行日志或构建产物。
 - 逐轮调参报告及未采用的BM25实验保存在本机被忽略的`artifacts/maintenance-archive/`，
   不属于部署步骤。当前结果统一在[性能说明](../docs/performance-concurrency.md)和
-  [知识库质量说明](../docs/rag-evaluation-v4.md)维护。
+  [知识库验收](../docs/knowledge-base-checkpoint.md)维护。
+
+## 命令策略诊断
+
+`build/ragent-policy`只解析完整命令并输出分级结果，不执行命令，保留用于调试当前C策略。
+客户端使用同一策略库；真实命令执行与终端续行验证见[验证说明](../docs/testing.md#分级命令与容器验证)。
 
 ## 网络与性能工具
 
@@ -44,12 +48,12 @@ Python工具在仓库根目录通过`.venv/bin/python -m tools.<模块名> --hel
 
 旧版及独立验证集文件名中的版本号用于标识固定标注，当前评测仍会合并使用，不应删除。
 部分对照工具依赖本机`artifacts/rag-optimization/`等历史冻结资料，仓库不包含这些文件；
-它们是维护工具，不保证全新克隆后直接运行。新设备应使用`ragent-manual import`
-或部署脚本自行入库，不需要历史缓存或实验组装工具。质量口径和限制见
+它们是维护工具，不保证全新克隆后直接运行。新设备默认由部署脚本下载并恢复发布快照；只有维护自建库时才主动运行`ragent-manual import`，
+不需要历史缓存或实验组装工具。质量口径和限制见
 [多粒度验收](../docs/rag-evaluation-v4.md)。
 
 `validate_cmd.py`执行真实DeepSeek CMD验收，使用独立持久预算账本（80次模型、40次Embedding，
-失败调用也计入）。precheck为两条诊断冒烟，formal为冻结的12条自然语言用例；fix可使用
-`--case`选择已有用例，13/14是针对已入库ps/ls手册的检索加诊断补充验证。
+失败调用也计入）。四条固定用例覆盖pwd、检索与pwd组合、非交互写入拦截；
+`--case 1..4`选择用例，`--phase`按precheck/formal/fix分别记录并限制预算。
 仅在明确允许云端调用时运行；不要删除或重置账本来重复付费测试。使用方式与本轮结果见
-[CMD验证](../docs/testing.md#cmd沙箱与真实模型验证)。
+[CMD验证](../docs/testing.md#分级命令与容器验证)。

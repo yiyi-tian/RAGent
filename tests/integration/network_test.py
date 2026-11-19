@@ -304,7 +304,10 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertEqual(result.stdout.strip(), "server received: --help")
 
     def test_client_repl(self):
-        script = "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n/back\n/cmd\n/list\nthird\n/back\n/status\n/exit\n"
+        script = (
+            "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n"
+            "/back\n/cmd\n/list\nthird\n/back\n/status\n/exit\n"
+        )
         result = self.client(input=script)
         self.assertEqual(result.returncode, 0, result.stderr)
         for query in ("普通输入", "first", "one-shot", "second", "third"):
@@ -312,8 +315,19 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertIn("  ____      _    ____", result.stdout)
         self.assertNotIn("第一阶段", result.stdout)
         self.assertIn("检索 Linux 手册后回答", result.stdout)
-        self.assertIn("工作区为本客户端启动目录", result.stdout)
-        self.assertIn("拒绝即结束整个任务", result.stdout)
+        self.assertIn("未知命令，输入 /help 查看帮助。", result.stdout)
+        self.assertNotIn("命令工具：run_command", result.stdout)
+        self.assertNotIn("[问题]", result.stdout)
+        self.assertNotIn("不带问题时切换模式", result.stdout)
+        help_rows = []
+        for line in result.stdout.splitlines():
+            if line.startswith("/"):
+                help_rows.append(line)
+        self.assertEqual(len(help_rows), 10)
+        for row in help_rows:
+            command, description = row.split(maxsplit=1)
+            self.assertEqual(row, f"{command:<12}{description}")
+        self.assertNotIn("/list", "\n".join(help_rows))
         self.assertIn("默认使用 Agent 模式", result.stdout)
         self.assertIn("agent>", result.stdout)
         self.assertIn("chat>", result.stdout)

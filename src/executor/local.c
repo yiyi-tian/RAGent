@@ -4,8 +4,8 @@
 #include "executor/command.h"
 #include "executor/container.h"
 #include "executor/policy.h"
-#include "executor/network.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -29,71 +29,76 @@ static json_object *result(const char *status, const char *text, const char *eff
     return value;
 }
 
-static bool confirm(const char *command,
-    const char *workspace,
-    const char *cwd,
-    json_object *policy,
-    const CommandAuthorization *authorization)
+static void show_command(
+    const char *command, const char *workspace, const char *cwd, json_object *policy)
 {
-    if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-        return false;
-    }
     fputs("即将执行：\n----- 命令原文开始 -----\n", stderr);
-    if (terminal_write(stderr, (const unsigned char *)command, strlen(command)) != 0) {
-        return false;
-    }
+    terminal_write(stderr, (const unsigned char *)command, strlen(command));
     fputs("\n----- 命令原文结束 -----\n工作目录：", stderr);
     terminal_write(stderr, (const unsigned char *)workspace, strlen(workspace));
     fputc('/', stderr);
     terminal_write(stderr, (const unsigned char *)cwd, strlen(cwd));
-    fprintf(stderr,
-        "\n风险等级：%s\n可能风险：",
+    fprintf(stderr, "\n风险等级：%s\n可能风险：",
         json_object_get_int(json_object_object_get(policy, "level")) == 2 ? "中" : "高");
     json_object *risks = json_object_object_get(policy, "risks");
     for (size_t index = 0; index < json_object_array_length(risks); ++index) {
-        if (index != 0) {
+        if (index > 0) {
             fputs("；", stderr);
         }
         fputs(json_object_get_string(json_object_array_get_idx(risks, index)), stderr);
     }
-    fputs("\n本次网络授权：", stderr);
-    fputs(json_object_to_json_string_ext(authorization->network, JSON_C_TO_STRING_PLAIN), stderr);
-    fputs("\n本次凭证授权（值不展示）：", stderr);
-    json_object_object_foreach(authorization->environment, name, value)
-    {
-        (void)value;
-        fprintf(stderr, " %s", name);
+    fputc('\n', stderr);
+}
+
+static bool confirm(int64_t approval_deadline, const volatile sig_atomic_t *cancelled)
+{
+    while (!*cancelled) {
+        fputs("是否执行？[y/N] ", stderr);
+        if (fflush(stderr) != 0) {
+            return false;
+        }
+        struct pollfd input = {
+            .fd = STDIN_FILENO,
+            .events = POLLIN,
+        };
+        if (poll(&input, 1, (int)command_time_left(approval_deadline, 900000)) != 1) {
+            return false;
+        }
+        char line[64];
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            return false;
+        }
+        if (strchr(line, '\n') == NULL) {
+            int byte;
+            do {
+                byte = getchar();
+            } while (byte != '\n' && byte != EOF);
+            fputs("输入过长，请重新确认。\n", stderr);
+            continue;
+        }
+        char *start = line;
+        while (isspace((unsigned char)*start)) {
+            ++start;
+        }
+        size_t length = strlen(start);
+        while (length > 0 && isspace((unsigned char)start[length - 1])) {
+            start[--length] = '\0';
+        }
+        for (size_t index = 0; index < length; ++index) {
+            if ((unsigned char)start[index] < 128) {
+                start[index] = (char)tolower((unsigned char)start[index]);
+            }
+        }
+        if (strcmp(start, "y") == 0 || strcmp(start, "yes") == 0 || strcmp(start, "是") == 0) {
+            return true;
+        }
+        if (*start == '\0' || strcmp(start, "n") == 0 || strcmp(start, "no") == 0
+            || strcmp(start, "否") == 0) {
+            return false;
+        }
+        fputs("请输入y/yes/是或n/no/否。\n", stderr);
     }
-    for (size_t index = 0; index < json_object_array_length(authorization->files); ++index) {
-        json_object *file = json_object_array_get_idx(authorization->files, index);
-        fputs("\n只读文件：", stderr);
-        const char *source = json_object_get_string(json_object_object_get(file, "source"));
-        terminal_write(stderr, (const unsigned char *)source, strlen(source));
-        fprintf(stderr,
-            " → /run/ragent/credentials/%s",
-            json_object_get_string(json_object_object_get(file, "name")));
-    }
-    if (authorization_has_credentials(authorization)) {
-        fputs(
-            "\n可能风险：命令能够读取上述凭证，并可能向获准地址发送数据；输出仅本地展示。", stderr);
-    }
-    fprintf(stderr, "\n执行时限：%u秒\n是否执行？[是/否] ", authorization->timeout_ms / 1000);
-    if (fflush(stderr) != 0) {
-        return false;
-    }
-    struct pollfd input = {
-        .fd = STDIN_FILENO,
-        .events = POLLIN,
-    };
-    if (poll(&input, 1, (int)command_time_left(authorization->approval_deadline_ms, 900000)) != 1) {
-        return false;
-    }
-    char line[64];
-    if (fgets(line, sizeof(line), stdin) == NULL) {
-        return false;
-    }
-    line[strcspn(line, "\r\n")] = '\0';
-    return strcmp(line, "是") == 0;
+    return false;
 }
 
 static int execution_slot(
@@ -142,15 +147,9 @@ static int execution_slot(
     return -1;
 }
 
-json_object *local_command(const char *command,
-    int workspace,
-    const char *cwd,
-    const char *observer,
-    const char *socket,
-    LocalTaskReady ready,
-    CommandMonitor monitor,
-    void *context,
-    const volatile sig_atomic_t *cancelled)
+json_object *local_command(const char *command, int workspace, const char *cwd,
+    const char *observer, const char *socket, LocalCommandOutput output, LocalTaskReady ready,
+    CommandMonitor monitor, void *context, const volatile sig_atomic_t *cancelled)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
@@ -173,8 +172,7 @@ json_object *local_command(const char *command,
     json_object *denial = json_object_object_get(policy, "denial_reason");
     if (denial != NULL || *cancelled) {
         json_object *error = result("failed",
-            denial == NULL ? "任务已取消，未执行" : json_object_get_string(denial),
-            "none");
+            denial == NULL ? "任务已取消，未执行" : json_object_get_string(denial), "none");
         json_object_put(policy);
         return error;
     }
@@ -184,45 +182,28 @@ json_object *local_command(const char *command,
     }
     int level = json_object_get_int(json_object_object_get(policy, "level"));
     char image[72];
-    CommandAuthorization authorization;
-    authorization_init(&authorization);
     if (level != 1) {
         if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
             json_object_put(policy);
-            authorization_destroy(&authorization);
             json_object *value = result("cancelled", "需要交互确认，命令未执行", "none");
             json_object_object_add(value, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
             return value;
         }
         if (!container_resolve_image(socket, image, cancelled)) {
             json_object_put(policy);
-            authorization_destroy(&authorization);
-            return result("failed", "隔离或命令运行镜像不可用，未执行", "none");
+            return result("failed", "命令运行环境不可用，未执行", "none");
         }
-        if (!authorization_timeout(&authorization)
-            || (level == 3 && !authorization_prompt(&authorization))) {
-            json_object_put(policy);
-            authorization_destroy(&authorization);
-            return result("cancelled", "本地授权已取消；后续步骤均不得执行", "none");
-        }
-        if (json_object_array_length(authorization.network) > 0
-            && !network_resolve_image(socket, authorization.gateway_image, cancelled)) {
-            json_object_put(policy);
-            authorization_destroy(&authorization);
-            return result("failed", "网络隔离镜像不可用，未执行", "none");
-        }
-        bool approved = confirm(command, resolved, cwd, policy, &authorization);
+        show_command(command, resolved, cwd, policy);
+        bool approved = confirm(command_now_ms() + 900000, cancelled);
         if (!approved || *cancelled || (ready != NULL && !ready(context))) {
             json_object_put(policy);
-            authorization_destroy(&authorization);
-            return result("cancelled", "用户已取消或任务过期；后续步骤均不得执行", "none");
+            return result("cancelled", "已取消，本次命令未执行。", "none");
         }
     }
     json_object_put(policy);
-    authorization.deadline_ms = command_now_ms() + (level == 1 ? 10000 : authorization.timeout_ms);
-    int slot = execution_slot(authorization.deadline_ms, monitor, context, cancelled);
+    int64_t deadline = command_now_ms() + (level == 1 ? 10000 : 120000);
+    int slot = execution_slot(deadline, monitor, context, cancelled);
     if (slot < 0) {
-        authorization_destroy(&authorization);
         return result("failed", "本机执行槽已满、等待超时或任务取消，未执行", "none");
     }
     CommandResult captured;
@@ -236,30 +217,13 @@ json_object *local_command(const char *command,
         json_object_object_add(request, "cwd", json_object_new_string(cwd));
         const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
         char *arguments[] = { (char *)observer, "--workspace-fd", NULL };
-        status = command_capture_monitored(observer,
-            arguments,
-            encoded,
-            strlen(encoded),
-            65536,
-            command_time_left(authorization.deadline_ms, 10000),
-            workspace,
-            monitor,
-            context,
-            cancelled,
-            &captured);
+        status = command_capture_monitored(observer, arguments, encoded, strlen(encoded), 65536,
+            command_time_left(deadline, 10000), workspace, monitor, context, cancelled, &captured);
         json_object_put(request);
     } else {
         ContainerResult outcome;
-        status = container_command(command,
-            workspace,
-            cwd,
-            socket,
-            image,
-            &authorization,
-            monitor,
-            context,
-            cancelled,
-            &outcome);
+        status = container_command(command, workspace, cwd, socket, image, deadline, monitor,
+            context, cancelled, &outcome);
         captured = outcome.command;
         invoked = outcome.invoked;
         cleanup_failed = outcome.cleanup_failed;
@@ -274,17 +238,12 @@ json_object *local_command(const char *command,
     if (text == NULL) {
         json_object_object_add(value, "text", json_object_new_string("执行输出转换失败"));
     } else {
-        terminal_write(stderr, (const unsigned char *)captured.output, captured.output_length);
-        if (captured.output_length > 0 && captured.output[captured.output_length - 1] != '\n') {
-            fputc('\n', stderr);
+        const char *model_text = text;
+        if (strlen(text) > 65536) {
+            model_text = "命令已结束；转义后的输出超过模型文本上限，"
+                         "原始结果可通过/details在本地查看";
         }
-        json_object_object_add(value,
-            "text",
-            json_object_new_string(authorization_has_credentials(&authorization)
-                    ? "命令已结束；本次使用了凭证，原始输出仅在客户端本地展示，不回传模型"
-                    : strlen(text) <= 65536
-                    ? text
-                    : "命令已结束；转义后的输出超过模型文本上限，原始结果仅在本地展示"));
+        json_object_object_add(value, "text", json_object_new_string(model_text));
         free(text);
     }
     json_object_object_add(value, "level", json_object_new_int(level));
@@ -294,6 +253,8 @@ json_object *local_command(const char *command,
     if (captured.code != NULL) {
         json_object_object_add(value, "code", json_object_new_string(captured.code));
     }
-    authorization_destroy(&authorization);
+    if (output != NULL) {
+        output(context, &captured);
+    }
     return value;
 }

@@ -1,7 +1,8 @@
 # 多粒度知识库验收与切换
 
-默认知识库已切换为 `linux_manual_v4`，检索策略为 `context`，默认导入规则为
-`multi-v4`。本机仍使用原有 8 本手册、百炼 `text-embedding-v4`（1024 维）和 Qdrant，
+本页记录八本手册集合`linux_manual_v4`的冻结验收，当前主线结果见[英文全量库验收](knowledge-base-checkpoint.md)。
+本次评测使用`context`策略，导入规则为
+`multi-v4`。本次评测语料为原有 8 本手册、百炼 `text-embedding-v4`（1024 维）和 Qdrant，
 共 1456 个检索单元：508 个段落块、948 个选项或子命令条目块。v1 集合完整保留。
 
 ## 验收结果
@@ -77,23 +78,10 @@ RAG、AGENT 两条链路通过：RAG 正确说明失败单元筛选，AGENT 调�
 低于 150 次、1200 条、20 次上限。段落向量直接复用，948 个新条目单独生成向量，
 没有为融合方案重新付费生成整库向量。失败也计入预算，无自动重试。
 
-## 使用与回退
+## 复现本页评测
 
-本机 `.env`、`.env.example`、Python 默认配置和导入默认规则已同步。
-日常启动仍为：
-
-```bash
-bash scripts/start.sh
-```
-
-已有本机数据无需再次入库。新机器按 [README](../README.md) 首次部署，默认同时生成
-段落及条目块；实际数量取决于安装的手册语言与发行包版本。旧 `.env` 不会被部署脚本
-覆盖，其他成员升级时应将集合设为 `linux_manual_v4`、策略设为 `context`，再向新集合
-导入或恢复对应数据；不要向旧集合混合导入。常规导入会调用 Embedding。
-
-若需回退本机检索，在 `.env` 将 `RAGENT_QDRANT_COLLECTION` 改回 `linux_manual_v1`、
-`RAGENT_RETRIEVAL_STRATEGY` 改为 `vector`，重启 Python 服务即可，不需重新入库。
-再次向旧集合导入必须显式使用 `--chunking v1`，且来源内容和版本必须一致。
+本页对应保留的`linux_manual_v4 + context`及原有八本手册数据、证据标注。
+复现时选择该集合，不向其中混入英文全量语料。当前部署与切换方法见[知识库说明](rag.md)。
 
 ## 复核资料
 

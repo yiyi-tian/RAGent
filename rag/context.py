@@ -57,11 +57,19 @@ class ManualContext:
             i for i, chunk in enumerate(document) if chunk["chunk_id"] == match["chunk_id"]
         )
         selected = [document[position]]
+        neighbors = []
+        if "manual_name" in match:
+            # 局部索引缺少中间章节，不能把排序相邻当作原文相邻。
+            for key in ("next_chunk_id", "previous_chunk_id"):
+                identity = match.get(key)
+                if identity is not None:
+                    neighbors.append(self.chunks[identity])
+        else:
+            for neighbor in (position + 1, position - 1):
+                if 0 <= neighbor < len(document):
+                    neighbors.append(document[neighbor])
         start, end = match["start"], match["end"]
-        for neighbor in (position + 1, position - 1):
-            if not 0 <= neighbor < len(document):
-                continue
-            chunk = document[neighbor]
+        for chunk in neighbors:
             left, right = min(start, chunk["start"]), max(end, chunk["end"])
             if chunk["section"] == match["section"] and right - left <= max_chars:
                 selected.append(chunk)

@@ -66,7 +66,7 @@ def entry_chunks(manual, target=500, limit=900):
                 ranges.append((start, end))
         for start, end in ranges:
             body = text[start:end]
-            decoration = re.search(r"[A-Z][A-Z0-9_.+-]*\(1\)", title)
+            decoration = re.search(r"[A-Z][A-Z0-9_.+-]*\([1-9][A-Za-z0-9]*\)", title)
             edge = entry_start == 0 or entry_end == len(text)
             if decoration and edge and body.strip() == title:
                 continue

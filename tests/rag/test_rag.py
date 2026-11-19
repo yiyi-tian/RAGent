@@ -1,6 +1,8 @@
 """独立模拟 HTTP 服务，不依赖云端凭据。"""
 
+import base64
 import json
+import struct
 import threading
 import unittest
 from typing import Any, assert_type
@@ -18,6 +20,7 @@ class Handler(BaseHTTPRequestHandler):
     points = {}
     embeddings_invalid = False
     response_status = 200
+    provider_error_code: str | None = None
     batch_sizes = []
 
     def log_message(self, format, *args):
@@ -56,9 +59,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self.body()
         if self.path == "/v1/embeddings":
             if self.response_status != 200:
-                return self.reply(
-                    self.response_status, {"error": {"message": "secret should not leak"}}
-                )
+                error = {"message": "secret should not leak"}
+                if self.provider_error_code is not None:
+                    error["code"] = self.provider_error_code
+                return self.reply(self.response_status, {"error": error})
             self.batch_sizes.append(len(body["input"]))
             data = [
                 {"index": index, "embedding": [1.0, 0.5, 0.1]}
@@ -120,9 +124,47 @@ class RagTests(unittest.TestCase):
         Handler.points = {}
         Handler.embeddings_invalid = False
         Handler.response_status = 200
+        Handler.provider_error_code = None
         Handler.batch_sizes = []
         self.embedding = Embedding(self.url + "/v1", "test-model", "test-key")
         self.store = Qdrant(self.url, "manual", "test-model", self.url + "/v1")
+
+    def test_base64_embeddings_decode_float32_and_preserve_indices(self):
+        data = [
+            {"index": 1, "embedding": base64.b64encode(struct.pack("<3f", 4, 5, 6)).decode()},
+            {"index": 0, "embedding": base64.b64encode(struct.pack("<3f", 1, 2, 3)).decode()},
+        ]
+        with patch("rag.services.request_json", return_value={"data": data}) as request:
+            self.assertEqual(self.embedding.embed(["first", "second"]), [[1, 2, 3], [4, 5, 6]])
+        self.assertEqual(request.call_args.args[2]["encoding_format"], "base64")
+
+    def test_http_error_keeps_provider_code_without_sensitive_body(self):
+        Handler.response_status = 403
+        Handler.provider_error_code = "AccessDenied.Unpurchased"
+        with self.assertRaisesRegex(ServiceError, "AccessDenied.Unpurchased") as caught:
+            self.embedding.embed(["text"])
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertFalse(caught.exception.retryable)
+
+    def test_credentials_in_error_code_are_redacted(self):
+        Handler.response_status = 403
+        Handler.provider_error_code = self.embedding.api_key
+        with self.assertRaises(ServiceError) as caught:
+            self.embedding.embed(["text"])
+        self.assertNotIn(self.embedding.api_key, str(caught.exception))
+
+    def test_invalid_base64_and_nonfinite_vectors_are_rejected(self):
+        values = [
+            "not valid base64!",
+            base64.b64encode(b"123").decode(),
+            base64.b64encode(struct.pack("<f", float("nan"))).decode(),
+        ]
+        for value in values:
+            with self.subTest(value=value):
+                data = {"data": [{"index": 0, "embedding": value}]}
+                with patch("rag.services.request_json", return_value=data):
+                    with self.assertRaises(ServiceError):
+                        self.embedding.embed(["text"])
 
     def test_missing_collection_is_optional_only_when_requested(self):
         missing = self.store._call("GET", allow_missing=True)
@@ -186,7 +228,26 @@ class RagTests(unittest.TestCase):
         with self.assertRaises(ServiceError):
             self.store.ensure_collection(4)
         Handler.points = {}
+
         self.assertEqual(search_linux_manual("不存在", self.embedding, self.store), [])
+
+    def test_legacy_import_cannot_overwrite_managed_collection_or_call_embedding(self):
+        self.store.ensure_collection(3, create=True)
+        assert Handler.collection is not None
+        Handler.collection["metadata"]["ragent_manual_scope"] = "managed"
+        chunk = {
+            "chunk_id": "11111111-1111-5111-8111-111111111111",
+            "source": "ls(1)",
+            "text": "existing manual",
+        }
+        self.store.upsert([chunk], [[1, 0.5, 0.1]])
+        with patch("rag.__main__.prepare_manual") as prepare:
+            with patch.object(self.embedding, "embed") as embed:
+                with self.assertRaisesRegex(ValueError, "import --all"):
+                    import_manuals(["ls"], self.embedding, self.store)
+        prepare.assert_not_called()
+        embed.assert_not_called()
+        self.assertEqual(Handler.points[chunk["chunk_id"]]["payload"], chunk)
 
     def test_context_strategy_reimport_and_search(self):
         from rag.chunking import manual_chunks

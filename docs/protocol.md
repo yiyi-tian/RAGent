@@ -142,7 +142,7 @@ code用于程序判断，message用于展示，不应解析message文字；messa
 
 两者消息体均为`{}`。PING由网络线程直接处理，不进入业务任务队列；PONG回显request_id。PONG只表示Agent网络循环能响应，不代表RAG、Qdrant或LLM健康。
 
-`/status`依赖健康检查和`/list`操作列表尚无独立线上消息类型，后续实现时另行明确；不能把PONG当成所有服务健康，也不能将本地模式切换发送成业务请求。
+`/status`使用PING检查服务连接，不检查模型、检索等依赖健康；不能把PONG当成所有服务健康，也不能将本地模式切换发送成业务请求。
 
 ## 4. 请求生命周期
 
@@ -205,6 +205,11 @@ COMMAND_PROPOSAL与初始请求使用相同request_id，例如：
 commands为1至4项；id非空且至多128字节，command非空且至多16384字节，cwd为至多512字节的
 工作区相对目录。每轮id不重复。服务端不发送私有模型历史、凭证或信任客户端提交的task_state。
 客户端独立验证整个提案，消耗令牌一次，重新分级，必要时从本地TTY确认。
+
+命令提案只包含id、command、cwd；网络和凭证不设提案字段或授权消息。
+容器默认联网，执行批准仍仅来自客户端本地TTY。TCP版本保持v2。
+客户端和Python服务须同步更新，使工具定义与本地执行策略一致。
+
 完成后COMMAND_RESULT携带同一continuation及按提案顺序的results；每项含id、status
 （success/failed/cancelled）、text（最多64 KiB）、effect（none/committed/unknown）。
 未知结果或清理失败停止后续执行。下一轮使用新令牌，整个任务最多4轮模型调用。

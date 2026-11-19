@@ -225,15 +225,6 @@ int command_capture(const char *path, char *const argv[], const char *input, siz
                            -1, NULL, NULL, cancelled, result);
 }
 
-int command_capture_workspace(const char *path, char *const argv[], const char *input,
-                               size_t input_length, size_t output_limit, unsigned timeout_ms,
-                               int workspace, const volatile sig_atomic_t *cancelled,
-                               CommandResult *result)
-{
-    return capture_process(path, argv, input, input_length, output_limit, timeout_ms,
-                           workspace, NULL, NULL, cancelled, result);
-}
-
 int command_capture_monitored(const char *path, char *const argv[], const char *input,
                                size_t input_length, size_t output_limit, unsigned timeout_ms,
                                int workspace, CommandMonitor monitor, void *context,
@@ -248,32 +239,4 @@ int command_run(const char *path, char *const argv[], unsigned timeout_ms,
 {
     return command_capture(path, argv, NULL, 0, COMMAND_OUTPUT_LIMIT,
                            timeout_ms, cancelled, result);
-}
-
-int command_diagnose(const char *target, unsigned timeout_ms,
-                     const volatile sig_atomic_t *cancelled, CommandResult *result)
-{
-    char *memory[] = {"free", "-b", NULL};
-    char *disk[] = {"df", "-P", "-k", "/", NULL};
-    char *processes[] = {"ps", "-eo", "pid,ppid,pcpu,pmem,comm", "--sort=-pcpu", NULL};
-    if (timeout_ms == 0 || timeout_ms > COMMAND_TIMEOUT_MAX_MS) {
-        initialize_result(result);
-        return -1;
-    }
-    char *load[] = {"uptime", NULL};
-    if (strcmp(target, "load") == 0) {
-        return command_run("/usr/bin/uptime", load, timeout_ms, cancelled, result);
-    }
-    if (strcmp(target, "memory") == 0) {
-        return command_run("/usr/bin/free", memory, timeout_ms, cancelled, result);
-    }
-    if (strcmp(target, "disk") == 0) {
-        return command_run("/usr/bin/df", disk, timeout_ms, cancelled, result);
-    }
-    if (strcmp(target, "processes") == 0) {
-        return command_run("/usr/bin/ps", processes, timeout_ms, cancelled, result);
-    }
-    initialize_result(result);
-    result->code = "COMMAND_NOT_ALLOWED";
-    return -1;
 }

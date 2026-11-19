@@ -2,7 +2,6 @@
 #include "executor/container.h"
 #include "executor/policy.h"
 #include "executor/owner.h"
-#include "executor/network.h"
 #include "protocol/protocol.h"
 
 #include <dirent.h>
@@ -232,7 +231,7 @@ bool container_resolve_image(
     char *inspect[] = {
         "image",
         "inspect",
-        "ragent-command-sandbox:v2",
+        "ragent-command-sandbox:v3",
         "--format",
         "{{.Id}}",
         NULL,
@@ -263,7 +262,7 @@ int container_command(const char *command,
     const char *cwd,
     const char *socket,
     const char *expected_image,
-    const CommandAuthorization *authorization,
+    int64_t deadline,
     CommandMonitor monitor,
     void *context,
     const volatile sig_atomic_t *cancelled,
@@ -271,9 +270,9 @@ int container_command(const char *command,
 {
     memset(outcome, 0, sizeof(*outcome));
     CommandResult *result = &outcome->command;
-    int64_t deadline = authorization != NULL && authorization->deadline_ms > 0
-        ? authorization->deadline_ms
-        : command_now_ms() + (authorization == NULL ? 120000 : authorization->timeout_ms);
+    if (deadline <= 0) {
+        deadline = command_now_ms() + 120000;
+    }
     if (!rootless(socket, deadline, cancelled)) {
         return failed(result, "rootless隔离、seccomp或cgroup不可用，未执行");
     }
@@ -317,7 +316,7 @@ int container_command(const char *command,
     char *inspect[] = {
         "image",
         "inspect",
-        "ragent-command-sandbox:v2",
+        "ragent-command-sandbox:v3",
         "--format",
         "{{.Id}}",
         NULL,
@@ -395,12 +394,6 @@ int container_command(const char *command,
         free(source);
         return failed(result, "工作目录过长，未执行");
     }
-    NetworkGateway gateway = { 0 };
-    CommandAuthorization offline;
-    authorization_init(&offline);
-    if (authorization == NULL) {
-        authorization = &offline;
-    }
     Arguments create = { 0 };
     const char *fixed[] = {
         "create",
@@ -409,7 +402,7 @@ int container_command(const char *command,
         "--label",
         "org.ragent.command=true",
         "--network",
-        "none",
+        "bridge",
         "--read-only",
         "--user",
         "0:0",
@@ -446,7 +439,6 @@ int container_command(const char *command,
     }
     if (status != 0) {
         destroy_arguments(&create);
-        authorization_destroy(&offline);
         unlink(blocked);
         rmdir(empty);
         rmdir(temporary);
@@ -459,7 +451,6 @@ int container_command(const char *command,
             json_object_put(owner);
         }
         destroy_arguments(&create);
-        authorization_destroy(&offline);
         unlink(blocked);
         rmdir(empty);
         rmdir(temporary);
@@ -473,39 +464,6 @@ int container_command(const char *command,
     status = append(&create, "--label");
     if (status == 0) {
         status = append(&create, owner_label);
-    }
-    if (status == 0) {
-        status = authorization_snapshot(authorization, temporary);
-    }
-    bool online = json_object_array_length(authorization->network) != 0;
-    if (status == 0 && online) {
-        status = network_start(socket,
-            authorization->gateway_image,
-            temporary,
-            authorization->network,
-            &gateway,
-            deadline,
-            cancelled);
-    }
-    const char *attachments[] = { "authorization.json", "credentials", "network.sock", NULL };
-    for (size_t index = 0; status == 0 && attachments[index] != NULL; ++index) {
-        if (index == 2 && !online) {
-            continue;
-        }
-        char host_path[4096];
-        char target_path[128];
-        snprintf(host_path, sizeof(host_path), "%s/%s", temporary, attachments[index]);
-        snprintf(target_path, sizeof(target_path), "/run/ragent/%s", attachments[index]);
-        char *spec = mount_spec(host_path, target_path, true);
-        if (spec == NULL) {
-            status = -1;
-        } else {
-            status = append(&create, "--mount");
-            if (status == 0) {
-                status = append(&create, spec);
-            }
-            free(spec);
-        }
     }
     const char *tail[] = {
         image,
@@ -521,19 +479,20 @@ int container_command(const char *command,
         failed(result, "无法完成本次授权与隔离配置，未执行");
         goto cleanup;
     }
-    status = docker(socket, create.values, 10000, deadline, cancelled, &captured);
+    status = docker(socket, create.values, 120000, deadline, cancelled, &captured);
     destroy_arguments(&create);
     if (status != 0) {
         failed(result, "容器创建失败，未执行");
         goto cleanup;
     }
+    // 准备阶段共用请求剩余时限，避免冷启动被额外的10秒上限提前中断。
     char *start[] = { "start", name, NULL };
-    if (docker(socket, start, 10000, deadline, cancelled, &captured) != 0) {
+    if (docker(socket, start, 120000, deadline, cancelled, &captured) != 0) {
         failed(result, "容器启动失败，未执行");
         status = -1;
         goto cleanup;
     }
-    const char *probe = "import os,json,pathlib,socket\n"
+    const char *probe = "import os,json,pathlib\n"
                         "s=os.stat('/workspace');v=os.statvfs('/')\n"
                         "p=pathlib.Path('/sys/fs/cgroup')\n"
                         "state=pathlib.Path('/proc/self/status').read_text()\n"
@@ -543,13 +502,9 @@ int container_command(const char *command,
                         "ok=ok and (p/'memory.max').read_text().strip()=='536870912'\n"
                         "ok=ok and (p/'pids.max').read_text().strip()=='128'\n"
                         "ok=ok and (p/'cpu.max').read_text().strip()=='100000 100000'\n"
-                        "n=socket.socket();n.settimeout(1)\n"
-                        "try:\n n.connect(('8.8.8.8',443));ok=False\n"
-                        "except OSError as e:\n ok=ok and e.errno==101\n"
-                        "finally:\n n.close()\n"
                         "print(json.dumps({'ok':bool(ok),'device':s.st_dev,'inode':s.st_ino}))\n";
     char *check[] = { "exec", name, "/usr/bin/python3", "-I", "-S", "-c", (char *)probe, NULL };
-    if (docker(socket, check, 10000, deadline, cancelled, &captured) != 0) {
+    if (docker(socket, check, 120000, deadline, cancelled, &captured) != 0) {
         failed(result, "隔离探针不可用，未执行");
         status = -1;
         goto cleanup;
@@ -598,7 +553,7 @@ int container_command(const char *command,
         NULL,
         0,
         65536,
-        command_time_left(deadline, authorization->timeout_ms),
+        command_time_left(deadline, 120000),
         -1,
         monitor,
         context,
@@ -607,21 +562,17 @@ int container_command(const char *command,
 cleanup: {
     volatile sig_atomic_t cleanup_cancelled = 0;
     char *remove[] = { "rm", "--force", name, NULL };
-    if (docker(socket, remove, 5000, 0, &cleanup_cancelled, &captured) != 0) {
+    if (docker(socket, remove, 15000, 0, &cleanup_cancelled, &captured) != 0) {
         char *check[] = { "container", "inspect", name, NULL };
         int inspected = docker(socket, check, 5000, 0, &cleanup_cancelled, &captured);
         outcome->cleanup_failed = inspected == 0 || strstr(captured.output, "No such") == NULL;
     }
 }
-    if (!network_stop(socket, temporary, &gateway)) {
-        outcome->cleanup_failed = true;
-    }
-    authorization_destroy(&offline);
     // 资源清理未完成时保留所有者记录，客户端退出后由独立回收服务继续清理。
     if (outcome->cleanup_failed) {
         return -1;
     }
-    bool files_removed = authorization_cleanup(temporary);
+    bool files_removed = true;
     if (unlink(blocked) != 0) {
         files_removed = false;
     }

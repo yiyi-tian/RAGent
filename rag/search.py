@@ -15,6 +15,8 @@ def search_linux_manual(query, embedding, store, limit=5):
     store.ensure_collection(len(vector))
     if getattr(store, "retrieval_strategy", "vector") == "context":
         store.prepare_search()
+        if getattr(store, "lazy_context", False):
+            return store.search_context(vector, limit)
         if store.search_index.multigrain:
             coarse, fine = store.search_multigrain(vector, max(20, limit))
             return store.search_index.select_multigrain(coarse, fine, limit)

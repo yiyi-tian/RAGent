@@ -37,7 +37,14 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         )
         proposal = await advance_task(self.task(), model)
         self.assertEqual(
-            proposal["commands"], [{"id": "original-id", "command": "pwd", "cwd": "."}]
+            proposal["commands"],
+            [
+                {
+                    "id": "original-id",
+                    "command": "pwd",
+                    "cwd": ".",
+                }
+            ],
         )
         self.assertEqual(len(model.messages), 1)
         state = json.loads(json.dumps(proposal["state"]))
@@ -168,6 +175,26 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["actions"][0]["status"], "success")
         self.assertEqual(final["actions"][1]["status"], "failed")
         self.assertEqual(len(model.messages), 1)
+
+    async def test_unknown_command_arguments_are_rejected(self):
+        model = Script(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "run_command",
+                            "args": {"command": "echo x", "approved": True},
+                            "id": "bad",
+                        }
+                    ],
+                ),
+                AIMessage(content="参数无效，未执行"),
+            ]
+        )
+        final = await advance_task(self.task(), model)
+        self.assertEqual(final["kind"], "final")
+        self.assertNotIn("commands", final)
 
     async def test_round_count_survives_resume(self):
         calls = [

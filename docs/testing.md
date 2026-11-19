@@ -9,16 +9,18 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$PWD/.venv/
 cmake --build build -j 2
 ctest --test-dir build --output-on-failure
 .venv/bin/python -m compileall -q python rag tools tests
-.venv/bin/pyright --pythonpath .venv/bin/python
+.venv/bin/pyright
 .venv/bin/black --check python rag tools tests
 ```
 
 Pyright统一覆盖`python/ragent`、`rag`、`tools`和`tests`，不能只凭单个目录通过宣称全部类型检查通过。
+项目配置默认使用根目录的`.venv`。编辑器提示无法导入已安装依赖时，选择
+`.venv/bin/python`作为Python解释器；已有解释器选择可能覆盖工作区默认值。
 GitHub Actions在push及pull request时执行同范围的语法、类型、格式、Release构建与回归检查，
 使用Mock和本地受控接口，无需配置云端密钥。检查失败须修复后再交付；分支保护仍由仓库管理员配置。
 
 CTest 包含线程池背压、部署脚本、RAG、并发、网络、Agent、固定工作进程和
-独立C负载发生器、命令策略、内核只读边界、网络授权及终端转义。当前共17组。
+独立C负载发生器、命令策略、内核只读边界及终端转义。当前共14组。
 Agent 测试依赖已安装的项目及
 Python 运行依赖；依赖不齐时 CMake 会提示未启用，不能将其当作完整验收。
 网络测试仅需 Python 标准库，服务与集成测试使用动态端口。Agent 测试串行运行，
@@ -110,8 +112,9 @@ find "$report_dir" -type f -print
 ## 部署脚本验证
 
 `deployment-unit` 使用临时目录、模拟 Docker/包管理命令和本地受控服务，验证
-`scripts/start.sh` 的部署创建流程、日常免安装构建与付费查询、启动清理、空库和端口占用处理，不安装软件、不访问云端。
-这不代替另一台机器上 Docker 拉取、手册实际入库和真实模型调用的部署验收。
+`scripts/start.sh`的部署创建、快照恢复入口、日常免安装构建与云端查询、启动清理、空库和端口占用处理。
+`tests/rag/test_snapshot.py`覆盖版本兼容、清单、SHA256、流式传输、已有集合保护及恢复失败。
+测试不安装软件、不访问云端；不能代替新机Docker拉取、实际快照恢复和真实问答验收。
 
 
 ## 千连接负载发生器
@@ -154,14 +157,14 @@ set +a
 
 本机Ubuntu 24.04 amd64执行结果：
 
-- 干净Release构建使用 `-DCMAKE_C_FLAGS=-Werror`，17组CTest全部通过。
+- Release构建使用 `-DCMAKE_C_FLAGS=-Werror`，14组CTest全部通过。
 - Pyright、全范围语法编译和Black检查通过，覆盖python/ragent、rag、tools、tests。
 - 只读边界实际拒绝写入、截断、创建、删除、凭证内容、硬链接、符号链接逃逸、网络、
   其他程序执行及进程内存读取；流水线、条件链、通配符、文件计数和Git已暂存敏感文件过滤通过。
-- 9项C客户端与任务续行测试通过，包含本地TTY批准、拒绝、非交互拦截、环境/文件凭证输出隔离、
-  跨连接令牌拒绝、一次性续行、心跳及实际客户端工作目录。
-- 8项真实容器测试通过，包含写入回传与归属、敏感文件/硬链接/宿主机Socket隔离、工作区外拒绝、
-  默认无网、取消清理、显式环境注入、HTTPS精确授权及SNI拒绝、SSH授权端点握手。
+- 12项C客户端与任务续行测试通过，包含单次本地TTY批准、拒绝、非交互拦截、
+  无设置表单、详情缓存与清空、跨连接令牌拒绝、一次性续行、心跳及实际客户端工作目录。
+- 7项真实容器测试通过，包含写入回传与归属、敏感文件/硬链接/宿主机Socket隔离、工作区外拒绝、
+  默认联网访问HTTPS、取消清理，以及宿主机环境不注入容器。
 - 实际SIGKILL客户端后，回收服务删除遗留容器；此前写入保留，延迟写入没有发生。
 - 安装后的ragent在含中文、空格的仓库外目录执行只读命令通过；实际日常启动与PING通过。
   这次启动只检查本地依赖，没有调用付费模型或Embedding。
@@ -174,17 +177,22 @@ RAGENT_TEST_SANDBOX=1 RAGENT_SERVER="$PWD/build/agent-server" \
   .venv/bin/python -m unittest discover -s tests/agent -p test_task_transport.py -v
 ```
 
-网络测试访问example.com和ssh.github.com，网络不可用时会失败，不将其替换为假成功。
-SSH验证覆盖代理通道和SSH握手，未使用真实账户私钥验证远程认证或推送。
+容器联网测试实际访问example.com，网络不可用时会失败，不将其替换为假成功。
+不提供宿主机凭证注入或认证操作验收。
 自定义敏感名配置已实际验证追加规则及非法配置拒绝；未在另一台全新主机上验证整套安装脚本，也未验证其他操作系统或架构。
 
 ## 真实模型闭环
 
-本轮真实DeepSeek验证通过：客户端pwd、man(1)手册检索与pwd组合、非交互写入拦截、
-在终端核对并批准 `touch approved-real-file` 后的真实写入，文件在客户端断连后仍存在。
-另有一次确认等待超时被安全取消，未执行写入。
-本轮共10次模型、2次Embedding；共享预算账本累计55/80次模型、6/40次Embedding，
-未重置或提高预算。没有重新进行吞吐或千在途压测，既有吞吐数据不能代表本地命令执行性能。
+当前默认联网版本通过上述本地回归，本次未新增付费模型或Embedding调用。
+此前真实模型写文件验证如下；该记录不能替代当前网络边界的验收，联网行为由真实容器测试覆盖。
+
+最新真实DeepSeek闭环：在临时工作区创建 `sum.c`，仅一次中风险确认，无时限、网络或凭证表单，
+最终回复简要说明创建结果，未展示工具中间输出。随后独立在容器中编译程序，输入 `2 3` 输出 `5`。
+该次消耗2次模型调用、0次Embedding，未增加判断或润色调用；共享账本累计57/80次模型、
+6/40次Embedding，未重置或提高预算。记录位于忽略的 `artifacts/cmd-ux/`。
+
+已有真实验证还覆盖客户端pwd、man(1)检索与pwd组合、非交互写入拦截，以及确认后的真实写入。
+没有重新进行吞吐或千在途压测，既有吞吐数据不能代表本地命令执行性能。
 
 ls -a组合用例曾检索到man(1)，模型说明证据不足，该用例不算检索质量通过。
 已修正验收工具：检查后端实际sources及completed状态，不把回答中提到的手册名当作命中。
@@ -204,3 +212,28 @@ set +a
 调用前持久化计数，失败和预留也计入；precheck/formal/fix模型额度分别16/48/16。
 报告、安装记录、构建与容器日志保存在忽略的 `artifacts/cmd-policy-implementation/`，
 预算保存在 `artifacts/cmd-validation/budget.json`，不提交运行资料或凭证。
+
+## 英文手册扫描与增量入库
+
+```bash
+.venv/bin/python -m unittest discover -s tests/rag -v
+.venv/bin/python -m unittest discover -s tests/deployment -v
+.venv/bin/pyright
+.venv/bin/python -m compileall -q python/ragent rag tools tests
+```
+
+覆盖英文1至9节及扩展章节、压缩链接、引用边界和缓存升级；新增向量估算、预算拒绝、
+模型与端点隔离、重复入库、正文更新与删除、数据库失败后向量复用、集合重建恢复、
+并发上限，以及不加载全库的上下文检索、重复标题边界、临时错误重试和实验入口的写入保护。默认测试不调用云端接口。
+
+可以额外指定本机Qdrant，验证真实数据库的完整增量闭环：
+
+```bash
+RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 \
+.venv/bin/python -m unittest discover -s tests/rag -p test_manual_import.py -v
+```
+
+该测试使用模拟Embedding和随机命名的独立集合，结束时删除自己创建的集合；
+不读写生产集合，不产生云端用量。未提供地址时仅跳过这一项。
+全量真实向量化、语义质量和端到端回答需另行验收，不能用模拟Embedding通过来替代。
+本机全量真实入库、零新增重复同步、来源级评测和真实C客户端结果见[扩充验收](knowledge-base-checkpoint.md)。

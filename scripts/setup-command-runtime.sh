@@ -4,14 +4,11 @@ set -euo pipefail
 umask 077
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_dir"
-for binary in curl openssl socat; do
-    if ! command -v "$binary" >/dev/null; then
-        sudo apt-get update
-        sudo apt-get install -y curl openssl socat
-        break
-    fi
-done
-bash scripts/setup-sandbox.sh --daemon-only
+if ! command -v curl >/dev/null; then
+    sudo apt-get update
+    sudo apt-get install -y curl
+fi
+bash scripts/setup-sandbox.sh
 socket_path="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ragent-sandbox-docker.sock"
 control_group=$(systemctl --user show ragent-sandbox-docker.service -p ControlGroup --value)
 if ! python3 - "$control_group" <<'PYTHON'
@@ -55,13 +52,10 @@ fi
 cmake --build build -j 2
 context=$(mktemp -d "$project_dir/artifacts/command-runtime/context-XXXXXX")
 trap 'rm -rf -- "$context"' EXIT
-cmake --build build --target ragent-launcher ragent-sni-check -j 2
-cp build/ragent-launcher build/ragent-sni-check "$context/"
+cmake --build build --target ragent-launcher -j 2
+cp build/ragent-launcher "$context/"
 docker --host "unix://$socket_path" build \
     --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
-    -f sandbox/commands.Dockerfile -t ragent-command-sandbox:v2 "$context"
+    -f sandbox/commands.Dockerfile -t ragent-command-sandbox:v3 "$context"
 
-docker --host "unix://$socket_path" build \
-    --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
-    -f sandbox/network.Dockerfile -t ragent-network-gateway:v2 "$context"
 bash scripts/install-client.sh

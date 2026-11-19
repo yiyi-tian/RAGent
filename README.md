@@ -1,211 +1,120 @@
 # RAGent
 
-RAGent 是面向 Linux 系统编程课程的多客户端 Agent。C17 客户端通过自定义 TCP
-协议接入 C 网络服务，工作线程通过 HTTP/JSON 调用 Python LangChain Agent。
-Agent 支持 DeepSeek 问答、Linux 手册检索和客户端分级命令执行；写操作须确认后在rootless容器中执行。
+面向 Linux 系统编程课程的命令行 Agent，支持 DeepSeek 对话、Linux 手册检索和命令执行。
+C17 客户端通过 TCP 连接 C 服务，Python LangChain Agent 编排模型与工具；知识库存储在 Qdrant。
+命令在客户端设备执行，工作区为启动客户端时所在的目录。
 
-## 一键本机部署
+## 首次部署
 
-Ubuntu 24.04 已安装并启动 Docker、具备 Python 3.11 以上时，可执行：
+以下命令从项目根目录执行，适用于 Ubuntu 24.04 amd64。需要 Python 3.11 以上、已启动的
+Docker Engine（含 `dockerd-rootless.sh` 组件），以及可使用 sudo 和 `systemctl --user` 的普通用户。
+首次部署需联网下载依赖和构建镜像。
+
+### 1. 配置模型
 
 ```bash
-cp .env.example .env
-# 编辑 .env，填写 DeepSeek 和百炼 Embedding 配置；已有 .env 时不覆盖。
+test -f .env || cp .env.example .env
+```
+
+编辑 `.env`，填写 `RAGENT_API_KEY`（DeepSeek）、`RAGENT_EMBEDDING_BASE_URL`
+和 `RAGENT_EMBEDDING_API_KEY`（百炼）。其余配置可先使用示例默认值。
+
+### 2. 部署并启动服务端
+
+```bash
 bash scripts/start.sh --deploy
 ```
 
-脚本在需要时通过 sudo 安装构建与手册依赖，创建或复用本机 Qdrant，安装 Python 依赖，
-构建 C 程序，导入默认八本手册并验证检索，再启动 DeepSeek Agent 与 C 服务。
-入库和检索会调用百炼并产生 API 用量，服务启动本身不发起 DeepSeek 问答。
-Qdrant 地址使用 `http://127.0.0.1:6333`，业务端口从 `config/agent.json` 读取。
-默认知识库为 `linux_manual_v4`，使用段落与条目两种粒度融合检索；本机质量验收与
-回退方式见[多粒度验收](docs/rag-evaluation-v4.md)。已有 `.env` 升级时需同步集合名
-和 `RAGENT_RETRIEVAL_STRATEGY=context`；旧集合保留，不能直接混入新分块。
-现有服务端口被占用时脚本退出，不终止已有服务；已有集合不匹配时需使用新集合名。
+脚本安装依赖、构建程序，创建或复用官方Qdrant，下载并恢复预构建知识库，
+再启动Python Agent HTTP服务和C TCP服务。已有匹配的完整集合直接复用；
+不会扫描本机手册或执行全量向量化。日常查询仍会产生Embedding和DeepSeek用量。
 
-日常启动直接执行 `bash scripts/start.sh`（也可带 `--skip-import`）。这一路径只检查本地
-配置、可执行文件、Qdrant 集合身份与非空状态，然后启动服务，不安装、不构建、不入库，
-也不发起付费检索检查。缺少构建产物时会提示先部署。
-更新代码后使用 `bash scripts/start.sh --deploy --skip-import` 重新安装和构建；
-部署路径仍会执行一次真实检索检查，产生少量 Embedding 用量。
-脚本保持前台运行，显示日志目录和客户端命令。在另一个终端进入仓库后执行：
+默认从[发布页](https://github.com/yiyi-tian/RAGent/releases/tag/kb-english-20261119)下载已校验的知识库快照。
+源码与知识库分开分发；发布页的`ragent-source-20261119.tar.gz`只包含配套源码，
+知识库由部署脚本单独下载。
+离线复制、快照升级和自建库操作见[知识库说明](docs/rag.md#快照部署与维护)。
 
-```bash
-./build/agent --timeout-ms 130000
-```
+保持此终端运行。Ctrl+C 停止 Agent 和 C 服务，Qdrant 及知识库数据保留。
+服务日志位于脚本打印的 `artifacts/deploy-*/` 目录；端口占用时脚本退出，不终止已有服务。
 
-使用自定义端口时以脚本打印的客户端命令为准。Ctrl+C 停止脚本启动的 Python 和 C 服务，
-Qdrant 容器与数据卷保留。日志在被忽略的 `artifacts/deploy-*/` 中。
-手动安装、构建及启动步骤如下。
+### 3. 安装客户端与命令运行环境
 
-## 安装与构建
-
-Ubuntu 24.04 需要 C17 编译器、CMake 3.16 以上、pkg-config、json-c、libcurl 和
-Python 3.11 以上。Python 依赖与开发工具配置见 `pyproject.toml`。
+另开终端，在项目根目录执行：
 
 ```bash
-sudo apt install build-essential cmake pkg-config libjson-c-dev libcurl4-openssl-dev python3-venv procps
-python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
-cmake --build build -j 2
-ctest --test-dir build --output-on-failure
+bash scripts/setup-command-runtime.sh
 ```
 
-安装后可以使用 `ragent-server`、`ragent-manual`、`ragent-evaluate` 和
-`ragent-evaluate-evidence` 命令，也支持 `python -m`。评测数据与快照不随 Python 包
-分发，评测需从仓库根目录运行或显式指定路径。依赖声明使用版本范围，尚无锁定文件。
-
-## 启动真实模型与检索
-
-准备本地 `.env`，填写 `.env.example` 中的 DeepSeek、百炼 Embedding 和 Qdrant
-配置。程序从环境读取配置，不自动加载 `.env`。Qdrant 需已有手册集合，部署与导入
-步骤见[知识库说明](docs/rag.md)。在可信 shell 中运行：
+脚本创建独立的 rootless Docker 服务、构建命令执行镜像，并安装 `~/.local/bin/ragent`。
+随后进入需要操作的目录启动客户端：
 
 ```bash
-set -a
-source .env
-set +a
-.venv/bin/ragent-server --model deepseek --retrieval qdrant
+cd /你的任务目录
+~/.local/bin/ragent
 ```
 
-另一终端启动 C 服务（保持运行）：
+默认连接 `127.0.0.1:9000`。服务端地址或端口不同时，使用 `--host` 和 `--port` 指定。
+远程使用时，客户端设备也需完成上述客户端安装。独立Ubuntu容器复现已通过，
+另一台物理设备和其他架构尚未验收；详见[发布验收](docs/release.md)。
+
+## 日常启动与更新
+
+在项目根目录启动服务端：
 
 ```bash
-./build/agent-server --config config/agent.json
+bash scripts/start.sh
 ```
 
-再打开一个终端启动交互客户端：
+另开终端，在任务目录运行 `~/.local/bin/ragent`。
+
+更新代码后，停止旧服务，再运行：
 
 ```bash
-./build/agent --timeout-ms 130000
+bash scripts/start.sh --deploy
 ```
 
-启动时显示 RAGent 文字 Logo，默认进入 AGENT 模式，直接输入问题即可。
-`/chat`、`/rag`、`/cmd` 切换模式，`/back` 返回 AGENT；`/help` 查看帮助，`/exit` 退出。
-客户端默认等待 130 秒，可通过 `--timeout-ms` 调整。响应较慢时，终端显示等待动画和
-已等待秒数，完成或失败后自动清除。Ctrl+C 关闭连接后，服务端丢弃尚未执行的任务，
-中止正在进行的内部 HTTP 请求，并协作取消 Python 后续调用；已经提交云端的调用
-可能仍产生用量。客户端不会自动重试。重定向输出或非交互终端不显示动画。
-例如：
+该命令更新依赖并重新构建，复用匹配的现有知识库，不调用云端检索。
+客户端设备重新执行首次部署中的客户端安装脚本，更新已安装程序及命令镜像。
+知识库升级通过新集合恢复、验证后切换，不在普通启动时自动覆盖。
+本机手册建库仍作为可选维护操作，使用独立集合，可能产生Embedding费用；
+操作与缓存说明见[知识库说明](docs/rag.md)。
+
+## 使用
+
+默认进入 Agent 模式，直接输入任务；`/help` 查看指令，`/exit` 退出。
 
 ```text
 agent> 解释 Linux 文件权限
-agent> /rag
-rag> 如何列出隐藏文件？
-rag> /back
-agent> /exit
+agent> 帮我在当前工作区编写一个计算两数之和的 Python 程序
+agent> /details
 ```
 
-| 模式 | 当前行为 |
+| 模式 | 行为 |
 |---|---|
-| CHAT | 直接调用模型，不提供工具 |
-| RAG | 强制先检索 Linux 手册，再交给模型回答并回传来源 |
-| CMD | 模型提出Shell命令，客户端按风险分级确认与执行 |
-| AGENT | 模型自主组合检索、诊断及已启用的文件工具 |
+| `/agent` | 自动选择检索或命令工具，默认模式 |
+| `/chat` | 普通对话，不调用工具 |
+| `/rag` | 检索 Linux 手册后回答，显示来源 |
+| `/cmd` | 提出命令，由客户端判定和执行 |
 
-C 请求预算由 agent_timeout_ms 配置，默认 125 秒，从完整请求入队开始，包含排队及
-HTTP 调用。过期任务不再执行；Python 接收剩余预算并与自身默认 120 秒取较小值。
-客户端等待默认 130 秒。结果队列与网络发送不属于业务执行预算。
-单次模型调用超时和输出 Token 上限从环境读取。没有成功工具结果时总超时返回错误；
-已有工具结果时可返回明确标注未完成的部分结果。模型失败不会切换为 Mock 回答。
+只读命令自动执行；其他命令展示完整内容及风险，经用户确认后在容器中执行。
+输入 `y/yes/是` 批准，`n/no/否` 或空行取消整个任务。容器默认联网，不注入宿主机凭证；
+写入反映到真实工作区，取消或断连不回滚已完成的修改。工具中间输出默认隐藏，
+`/details` 查看最近任务的本地执行详情。具体边界见[命令执行说明](docs/command-policy.md)。
 
-## 本地 Mock 与网络测试入口
+对话不保存跨请求历史。客户端默认等待130秒，可用 `--timeout-ms` 调整。
+需要单次请求时可使用 `~/.local/bin/ragent --mode rag --query '如何列出隐藏文件？'`。
 
-```bash
-.venv/bin/ragent-server
-./build/agent-server --config config/agent.json
-./build/agent
-```
+## 配置与开发文档
 
-Python 不带参数时使用 Mock 模型及检索；`--retrieval qdrant` 可单独启用真实检索。
-`config/agent.json` 统一配置网络、线程池和 Python 后端，排队与 HTTP 调用的合计预算为 125 秒。
-模型与检索方式由 Python 启动参数选择。独立网络验证可不带 `--config` 启动 C 服务，
-此时四种请求均返回固定响应。
+- [.env.example](.env.example)：模型、Embedding、Qdrant 与并发配置；密钥仅填写在本地 `.env`。
+- [config/agent.json](config/agent.json)：C 服务监听地址、线程池和 Python Agent 地址。
+  默认 C 服务端口9000、Agent 端口9001，Qdrant 本机端口6333。
+- [开发计划](docs/development-plan.md)：当前进度与阶段验收。
+- [验证说明](docs/testing.md)：构建、检查、测试与已知限制。
+- [模块接口](docs/module-interfaces.md)与[TCP 协议](docs/protocol.md)：架构和通信约定。
+- [CMD 开发指导](docs/cmd-development.md)：命令工具开发边界。
+- [知识库](docs/rag.md)与[知识库验收](docs/knowledge-base-checkpoint.md)：入库、存储和质量结果。
+- [并发配置与测量](docs/performance-concurrency.md)：性能数据及适用范围。
+- [工具说明](tools/README.md)与[编码约定](AGENTS.md)：开发工具和协作要求。
 
-Python 可通过 `--workers 1..4` 或 `RAGENT_AGENT_WORKERS` 设置固定工作进程数，默认1。
-模型并发和检索线程配置是整组总量，按进程均分；每个进程独立持有HTTP客户端与只读手册
-索引。增加进程的性能收益需按实际机器和上游服务测量，容量验收见
-[高并发配置与测量](docs/performance-concurrency.md)。
-
-## CMD 工具
-
-命令作用于客户端启动目录。只读命令自动执行；写入与向外行动须逐条确认，
-在rootless容器内执行，写入反映到真实工作区，断连后保留。
-首次在客户端设备执行 `bash scripts/setup-command-runtime.sh`，然后在任意任务目录
-运行 `~/.local/bin/ragent`。网络、凭证、SSH和隔离限制见[命令执行说明](docs/command-policy.md)。
-服务端与客户端须同时升级，TCP v2拒绝旧版本。
-
-## 可选：单次请求
-
-只发送一个问题并退出时，使用 `--query`，可通过 `--mode` 指定模式。
-单次请求不显示 Logo，仅输出回答和来源：
-
-```bash
-./build/agent --timeout-ms 130000 --mode rag --query '如何列出隐藏文件？'
-```
-
-## 架构与边界
-
-```mermaid
-flowchart LR
-    C[C17 客户端] -->|自定义 TCP| N[C17 epoll 服务与线程池]
-    N -->|HTTP / JSON| A[Python LangChain Agent]
-    A --> L[DeepSeek]
-    A --> R[Linux 手册检索]
-    R --> E[百炼 Embedding]
-    R --> Q[(Qdrant)]
-    N -->|命令提案| C
-    C --> T[C策略与用户确认]
-    T --> H[宿主机受限只读程序]
-    T --> D[rootless Docker]
-    D --> F[真实工作区挂载]
-    P[Python 离线入库] --> Q
-```
-
-网络服务使用单 epoll 线程、固定工作线程池、有界任务与完成队列和 eventfd 通知。
-默认 64 个工作线程，任务队列 1024 项、完成队列 256 项，最多 2048 个连接；每连接待发送缓冲上限 2 MiB。
-TCP 使用 20 字节大端头和 UTF-8 JSON，支持半包、粘包、部分写入及 request_id 关联。
-工作线程不直接写客户端 Socket，断连后的迟到结果按连接标识丢弃。
-
-Agent 每请求独立保存消息和工具结果，最多调用模型 4 次，每轮最多 4 个工具；
-DeepSeek 模型默认并发上限为 32，可用 RAGENT_MODEL_CONCURRENCY 设置。
-检索使用独立的 8 线程池，可用 RAGENT_RETRIEVAL_WORKERS 设置。
-环境示例通过 NO_PROXY 让 DeepSeek 和百炼接口直连；需要代理访问时调整该项。
-对话无跨请求历史和流式输出；工作区固定为客户端启动目录，文件在任务结束后保留。
-知识库包含 8 本手册、1456 个段落或条目检索单元，默认融合两种粒度；质量结果与限制见
-[多粒度验收](docs/rag-evaluation-v4.md)。
-
-## 开发与后续工作
-
-```bash
-.venv/bin/python -m compileall -q python rag tools tests
-.venv/bin/pyright --pythonpath .venv/bin/python
-.venv/bin/black --check python rag tools tests
-```
-
-网络、Agent、真实检索和 DeepSeek 已打通，构建与自动化检查结果见
-[验证说明](docs/testing.md)。CMD使用客户端分级策略与rootless工作区执行；
-跨设备部署仍需独立验收。断连取消、截止时间传播、
-资源关闭和本地就绪检查已实现。
-默认单进程与可选四进程配置均完成三轮32在途、600请求真实模型测试。
-四进程另完成真实千在途1000/1000成功，吞吐8.822请求/秒、混合P95为106.894秒。
-本轮吞吐优化已结束，不再以9请求/秒为目标；后续uvloop与工具绑定复用仅有受控验证，
-未重新进行付费千请求压测；这些数据不包含客户端命令确认与执行。配置、测量口径与版本边界见
-[并发配置与测量](docs/performance-concurrency.md)。
-
-## 文档与协作
-
-- [开发计划](docs/development-plan.md)：阶段状态和后续验收。
-- [CMD 开发指导](docs/cmd-development.md)：只读诊断、C 执行器与沙箱写操作路线。
-- [TCP 协议](docs/protocol.md)：帧格式和响应约定。
-- [模块接口](docs/module-interfaces.md)：模块职责、所有权和内部 HTTP 接口。
-- [验证说明](docs/testing.md)：检查命令、测试覆盖与限制。
-- [工具说明](tools/README.md)：回归、压测与知识库评测工具的用途和前置条件。
-- [高并发配置与测量](docs/performance-concurrency.md)：当前参数、真实模型扫描及受控规模验证。
-- [知识库](docs/rag.md)：Qdrant、手册入库、快照和检索配置。
-- [来源级评测](docs/rag-evaluation-v1.md)与[证据块评测](docs/rag-evidence-v1.md)：检索质量。
-- [编码与交付约定](AGENTS.md)。
-
-功能在 feature/* 分支开发；不兼容公共接口变更遵守小组确认约定。
-不提交密钥、构建产物、模型、快照或运行日志。项目未指定开源许可证，分发需经成员确认。
+不提交密钥、构建产物或运行资料。项目尚未指定开源许可证。

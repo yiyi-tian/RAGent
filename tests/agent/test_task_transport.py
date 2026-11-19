@@ -66,25 +66,26 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.reader, self.writer = await asyncio.open_connection("127.0.0.1", self.port)
         self.addAsyncCleanup(self.close_client)
 
-    async def interactive_client(self, command, replies):
+    async def interactive_client(
+        self, command, replies, show_details=False, clear_before_details=False
+    ):
         self.model.command = command
         master, slave = pty.openpty()
         os.set_blocking(master, False)
         client = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
+        arguments = [str(client), "--port", str(self.port)]
+        if not show_details:
+            arguments.extend(["--mode", "cmd", "--query", "测试命令"])
         process = await asyncio.create_subprocess_exec(
-            str(client),
-            "--port",
-            str(self.port),
-            "--mode",
-            "cmd",
-            "--query",
-            "测试命令",
+            *arguments,
             cwd=self.directory.name,
             stdin=slave,
             stdout=slave,
             stderr=slave,
         )
         os.close(slave)
+        if show_details:
+            os.write(master, "/cmd 测试命令\n".encode())
         output = bytearray()
         cursor = 0
 
@@ -111,7 +112,14 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 # 同名提示可能重复；保留输出但后续等待从当前末尾开始。
                 if prompt in ("凭证环境变量名：", "允许的地址："):
                     output.extend(b"\n")
-            await asyncio.wait_for(process.wait(), 35)
+            if show_details:
+                await read_until("根据本地结果完成")
+                self.before_details = output.decode(errors="replace")
+                if clear_before_details:
+                    os.write(master, "/chat 新任务\n".encode())
+                    await read_until("根据本地结果完成")
+                os.write(master, b"/details\n/exit\n")
+            await asyncio.wait_for(process.wait(), 140)
             while True:
                 try:
                     block = os.read(master, 65536)
@@ -133,8 +141,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         output = await self.interactive_client(
             "touch rejected-file",
             [
-                ("执行时限秒", ""),
-                ("是否执行？[是/否]", "否"),
+                ("是否执行？[y/N]", "否"),
             ],
         )
         self.assertIn("touch rejected-file", output)
@@ -146,50 +153,73 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         await self.interactive_client(
             "touch approved-file",
             [
-                ("执行时限秒", ""),
-                ("是否执行？[是/否]", "是"),
+                ("是否执行？[y/N]", "  Y  "),
             ],
         )
         self.assertTrue((Path(self.directory.name) / "approved-file").exists())
         self.assertEqual(self.model.calls, 2)
 
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_file_credential_snapshot_stays_local(self):
-        credential = Path(self.directory.name) / ".env"
-        credential.write_text("FILE-CREDENTIAL-SENTINEL")
-        output = await self.interactive_client(
-            "cat /run/ragent/credentials/token",
-            [
-                ("执行时限秒", ""),
-                ("允许的地址：", ""),
-                ("凭证环境变量名：", ""),
-                ("本机凭证文件绝对路径", str(credential)),
-                ("容器内文件名", "token"),
-                ("本机凭证文件绝对路径", ""),
-                ("是否执行？[是/否]", "是"),
-            ],
-        )
-        self.assertIn("FILE-CREDENTIAL-SENTINEL", output)
-        self.assertNotIn("FILE-CREDENTIAL-SENTINEL", str(self.model.results))
-        self.assertEqual(credential.read_text(), "FILE-CREDENTIAL-SENTINEL")
+    async def test_quoted_heredoc_has_one_confirmation(self):
+        command = "cat > sum.c << 'EOF'\nint main(void) { return 0; }\nEOF\nls -l sum.c"
+        output = await self.interactive_client(command, [("是否执行？[y/N]", " y ")])
+        self.assertEqual(output.count("是否执行？"), 1)
+        self.assertIn("风险等级：中", output)
+        for unwanted in (
+            "执行时限秒",
+            "允许的地址：",
+            "凭证值",
+            "本机凭证文件绝对路径",
+            "实际影响：",
+        ):
+            self.assertNotIn(unwanted, output)
+        self.assertTrue((Path(self.directory.name) / "sum.c").exists())
 
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_credential_output_stays_local(self):
+    async def test_unknown_interpreter_does_not_ask_for_resources(self):
         output = await self.interactive_client(
-            "python3 -c \"import os; print(os.environ['TEST_TOKEN'])\"",
+            "python3 -c 'print(42)'",
+            [("是否执行？[y/N]", "yes")],
+            show_details=True,
+        )
+        self.assertNotIn("42\r\n", self.before_details)
+        self.assertIn("42\r\n", output)
+        self.assertNotIn("允许的地址：", output)
+        self.assertNotIn("凭证值", output)
+
+    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
+    async def test_details_clear_on_next_business_request(self):
+        output = await self.interactive_client(
+            "python3 -c 'print(98765)'",
+            [("是否执行？[y/N]", "是")],
+            show_details=True,
+            clear_before_details=True,
+        )
+        self.assertIn("最近任务没有本地执行详情", output)
+        self.assertNotIn("98765\r\n", output)
+
+    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
+    async def test_network_command_has_only_command_confirmation(self):
+        output = await self.interactive_client("curl --version", [("是否执行？[y/N]", "y")])
+        self.assertEqual(output.count("是否执行？"), 1)
+        self.assertNotIn("容器默认联网", output)
+        self.assertNotIn("执行时限120秒", output)
+        for unwanted in ("s 设置", "设置项：", "允许的地址：", "凭证值", "执行时限秒"):
+            self.assertNotIn(unwanted, output)
+
+    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
+    async def test_invalid_confirmation_does_not_execute(self):
+        output = await self.interactive_client(
+            "touch invalid-confirmation",
             [
-                ("执行时限秒", ""),
-                ("允许的地址：", ""),
-                ("凭证环境变量名：", "TEST_TOKEN"),
-                ("凭证值（隐藏输入）：", "LOCAL-ONLY-SENTINEL"),
-                ("凭证环境变量名：", ""),
-                ("本机凭证文件绝对路径", ""),
-                ("是否执行？[是/否]", "是"),
+                ("是否执行？[y/N]", "s"),
+                ("是否执行？[y/N]", "maybe"),
+                ("是否执行？[y/N]", ""),
             ],
         )
-        self.assertIn("LOCAL-ONLY-SENTINEL", output)
-        self.assertNotIn("LOCAL-ONLY-SENTINEL", str(self.model.results))
-        self.assertIn("仅在客户端本地展示", str(self.model.results))
+        self.assertIn("请输入y/yes", output)
+        self.assertFalse((Path(self.directory.name) / "invalid-confirmation").exists())
+        self.assertEqual(self.model.calls, 1)
 
     async def close_client(self):
         self.writer.close()

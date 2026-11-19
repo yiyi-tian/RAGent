@@ -1,0 +1,181 @@
+{
+  "version": "local-english-manual-v1",
+  "description": "全量英文手册来源级冒烟评测，含中英文提问和1至9节；来源命中不代表证据或回答正确。",
+  "cases": [
+    {
+      "id": "files-zh",
+      "query": "如何用 ls 显示隐藏文件和详细信息？",
+      "expected_sources": [
+        "ls(1)"
+      ]
+    },
+    {
+      "id": "password-zh",
+      "query": "如何用 passwd 锁定用户密码？",
+      "expected_sources": [
+        "passwd(1)"
+      ]
+    },
+    {
+      "id": "permissions-zh",
+      "query": "chmod 如何递归修改目录权限？",
+      "expected_sources": [
+        "chmod(1)"
+      ]
+    },
+    {
+      "id": "find-zh",
+      "query": "find 如何查找当前目录下以 .c 结尾的普通文件？",
+      "expected_sources": [
+        "find(1)"
+      ]
+    },
+    {
+      "id": "tar-en",
+      "query": "How can tar create and extract a gzip compressed archive?",
+      "expected_sources": [
+        "tar(1)"
+      ]
+    },
+    {
+      "id": "ssh-zh",
+      "query": "ssh 如何指定远程登录的端口和私钥文件？",
+      "expected_sources": [
+        "ssh(1)"
+      ]
+    },
+    {
+      "id": "socket-zh",
+      "query": "socket 系统调用的 domain、type 和 protocol 参数分别是什么？",
+      "expected_sources": [
+        "socket(2)"
+      ]
+    },
+    {
+      "id": "epoll-wait-en",
+      "query": "When does epoll_wait return EINTR and what does timeout zero mean?",
+      "expected_sources": [
+        "epoll_wait(2)"
+      ]
+    },
+    {
+      "id": "mmap-zh",
+      "query": "mmap 的 MAP_SHARED 与 MAP_PRIVATE 有什么区别？",
+      "expected_sources": [
+        "mmap(2)"
+      ]
+    },
+    {
+      "id": "malloc-zh",
+      "query": "malloc 和 calloc 分配内存有什么区别，失败时返回什么？",
+      "expected_sources": [
+        "malloc(3)"
+      ]
+    },
+    {
+      "id": "pthread-en",
+      "query": "What arguments does pthread_create pass to the thread start routine?",
+      "expected_sources": [
+        "pthread_create(3)"
+      ]
+    },
+    {
+      "id": "printf-zh",
+      "query": "C 标准库 printf 中 %zu 应该对应什么类型？",
+      "expected_sources": [
+        "printf(3)"
+      ]
+    },
+    {
+      "id": "null-zh",
+      "query": "/dev/null 读取和写入时分别有什么行为？",
+      "expected_sources": [
+        "null(4)"
+      ]
+    },
+    {
+      "id": "random-en",
+      "query": "How do /dev/random and /dev/urandom differ when entropy is unavailable?",
+      "expected_sources": [
+        "random(4)"
+      ]
+    },
+    {
+      "id": "fstab-zh",
+      "query": "/etc/fstab 中六个字段分别表示什么？",
+      "expected_sources": [
+        "fstab(5)"
+      ]
+    },
+    {
+      "id": "passwd-file-zh",
+      "query": "/etc/passwd 每一行用冒号分隔的七个字段分别是什么？",
+      "expected_sources": [
+        "passwd(5)"
+      ]
+    },
+    {
+      "id": "proc-zh",
+      "query": "proc 文件系统是什么，如何挂载 procfs？",
+      "expected_sources": [
+        "proc(5)"
+      ]
+    },
+    {
+      "id": "games-en",
+      "query": "What category of manual pages is described by intro in section 6?",
+      "expected_sources": [
+        "intro(6)"
+      ]
+    },
+    {
+      "id": "epoll-zh",
+      "query": "epoll 的边缘触发模式为什么通常要求使用非阻塞文件描述符？",
+      "expected_sources": [
+        "epoll(7)"
+      ]
+    },
+    {
+      "id": "signal-en",
+      "query": "What is the difference between standard signals and real-time signals?",
+      "expected_sources": [
+        "signal(7)"
+      ]
+    },
+    {
+      "id": "tcp-zh",
+      "query": "Linux TCP 中 TCP_NODELAY 选项有什么作用？",
+      "expected_sources": [
+        "tcp(7)"
+      ]
+    },
+    {
+      "id": "ip-zh",
+      "query": "ip 命令的 addr 和 route 对象分别管理什么？",
+      "expected_sources": [
+        "ip(8)"
+      ]
+    },
+    {
+      "id": "mount-en",
+      "query": "How can mount remount an existing filesystem as read-only?",
+      "expected_sources": [
+        "mount(8)"
+      ]
+    },
+    {
+      "id": "journal-zh",
+      "query": "journalctl 如何查看某个 systemd 服务最近的日志？",
+      "expected_sources": [
+        "journalctl(1)"
+      ]
+    },
+    {
+      "id": "driver-en",
+      "query": "What is the vmxnet VMware virtual network interface driver?",
+      "expected_sources": [
+        "vmxnet(9)"
+      ]
+    }
+  ]
+}

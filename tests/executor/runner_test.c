@@ -111,8 +111,6 @@ int main(int argc, char **argv)
             assert(WIFSIGNALED(child_status) && WTERMSIG(child_status) == SIGKILL);
         }
     }
-    assert(command_diagnose("cat /etc/passwd", 250, &cancelled, &result) == -1);
-    assert(strcmp(result.code, "COMMAND_NOT_ALLOWED") == 0);
     struct sigaction action = {0};
     action.sa_handler = cancel_command;
     sigemptyset(&action.sa_mask);

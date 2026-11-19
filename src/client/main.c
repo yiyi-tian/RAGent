@@ -35,6 +35,15 @@ typedef struct {
 } Options;
 
 typedef struct {
+    char *command;
+    char *cwd;
+    unsigned char *output;
+    size_t length;
+    bool capture_failed;
+    json_object *result;
+} CommandDetail;
+
+typedef struct {
     int socket_fd;
     unsigned timeout_ms;
     uint64_t next_request_id;
@@ -48,7 +57,60 @@ typedef struct {
     char workspace_name[4096];
     char observer[4096];
     char sandbox_socket[512];
+    CommandDetail details[16];
+    size_t detail_count;
 } Client;
+
+static void clear_details(Client *client)
+{
+    for (size_t index = 0; index < client->detail_count; ++index) {
+        CommandDetail *detail = &client->details[index];
+        free(detail->command);
+        free(detail->cwd);
+        if (detail->output != NULL) {
+            explicit_bzero(detail->output, detail->length);
+            free(detail->output);
+        }
+        if (detail->result != NULL) {
+            json_object_put(detail->result);
+        }
+        memset(detail, 0, sizeof(*detail));
+    }
+    client->detail_count = 0;
+}
+
+static void display_details(const Client *client)
+{
+    if (client->detail_count == 0) {
+        puts("最近任务没有本地执行详情。");
+        return;
+    }
+    for (size_t index = 0; index < client->detail_count; ++index) {
+        const CommandDetail *detail = &client->details[index];
+        printf("命令 %zu：\n", index + 1);
+        terminal_write(stdout, (const unsigned char *)detail->command, strlen(detail->command));
+        fputc('\n', stdout);
+        if (detail->result != NULL) {
+            printf("状态：%s；实际影响：%s\n",
+                json_object_get_string(json_object_object_get(detail->result, "status")),
+                json_object_get_string(json_object_object_get(detail->result, "effect")));
+        }
+        if (detail->capture_failed) {
+            puts("本地输出缓存不足，无法展示完整详情。");
+        }
+        if (detail->length > 0) {
+            terminal_write(stdout, detail->output, detail->length);
+            if (detail->output[detail->length - 1] != '\n') {
+                fputc('\n', stdout);
+            }
+        } else if (detail->result != NULL) {
+            const char *text = json_object_get_string(
+                json_object_object_get(detail->result, "text"));
+            terminal_write(stdout, (const unsigned char *)text, strlen(text));
+            fputc('\n', stdout);
+        }
+    }
+}
 
 static volatile sig_atomic_t interrupted = 0;
 
@@ -342,6 +404,7 @@ failure:
 
 static void client_destroy(Client *client)
 {
+    clear_details(client);
     if (client->workspace >= 0) {
         close(client->workspace);
         client->workspace = -1;
@@ -505,6 +568,7 @@ typedef struct {
     uint64_t id;
     const char *token;
     bool live;
+    CommandDetail *detail;
 } LocalTask;
 
 static bool task_alive(void *context)
@@ -549,6 +613,22 @@ static bool task_connected(void *context)
     return false;
 }
 
+static void capture_output(void *context, const CommandResult *captured)
+{
+    LocalTask *task = context;
+    CommandDetail *detail = task->detail;
+    if (captured->output_length == 0) {
+        return;
+    }
+    detail->output = malloc(captured->output_length);
+    if (detail->output == NULL) {
+        detail->capture_failed = true;
+        return;
+    }
+    memcpy(detail->output, captured->output, captured->output_length);
+    detail->length = captured->output_length;
+}
+
 static int execute_proposals(Client *client, const Frame *response)
 {
     json_object *body = json_parse_object(response->body, response->body_length);
@@ -556,6 +636,7 @@ static int execute_proposals(Client *client, const Frame *response)
     json_object *token = body == NULL ? NULL : json_object_object_get(body, "continuation");
     if (!client->local_policy || !json_object_is_type(commands, json_type_array) ||
         json_object_array_length(commands) == 0 || json_object_array_length(commands) > 4 ||
+        client->detail_count + json_object_array_length(commands) > 16 ||
         !json_object_is_type(token, json_type_string) || json_object_get_string_len(token) != 32) {
         if (body != NULL) {
             json_object_put(body);
@@ -627,6 +708,14 @@ static int execute_proposals(Client *client, const Frame *response)
             task.live = false;
             break;
         }
+        CommandDetail *detail = &client->details[client->detail_count++];
+        detail->command = strdup(json_object_get_string(command));
+        detail->cwd = strdup(json_object_get_string(cwd));
+        if (detail->command == NULL || detail->cwd == NULL) {
+            task.live = false;
+            break;
+        }
+        task.detail = detail;
         json_object *outcome;
         if (stopped) {
             outcome = json_object_new_object();
@@ -636,7 +725,7 @@ static int execute_proposals(Client *client, const Frame *response)
         } else {
             outcome = local_command(json_object_get_string(command), client->workspace,
                 json_object_get_string(cwd), client->observer, client->sandbox_socket,
-                task_alive, task_connected, &task, &interrupted);
+                capture_output, task_alive, task_connected, &task, &interrupted);
         }
         json_object_object_add(outcome, "id", json_object_get(id));
         json_object *code = json_object_object_get(outcome, "code");
@@ -645,7 +734,7 @@ static int execute_proposals(Client *client, const Frame *response)
         }
         const char *status = json_object_get_string(json_object_object_get(outcome, "status"));
         const char *effect = json_object_get_string(json_object_object_get(outcome, "effect"));
-        fprintf(stderr, "本地执行结果：%s；实际影响：%s\n", status, effect);
+        detail->result = json_object_get(outcome);
         json_object_array_add(results, outcome);
         client->cleanup_failed = client->cleanup_failed ||
             json_object_get_boolean(json_object_object_get(outcome, "cleanup_failed"));
@@ -656,6 +745,9 @@ static int execute_proposals(Client *client, const Frame *response)
         }
         client->cleanup_failed = client->cleanup_failed ||
             json_object_get_boolean(json_object_object_get(outcome, "cleanup_failed"));
+        if (client->cleanup_failed) {
+            fputs("执行环境清理失败，已停止后续操作；已完成的修改不会回滚。\n", stderr);
+        }
         stopped = strcmp(effect, "unknown") == 0 ||
             json_object_get_boolean(json_object_object_get(outcome, "cleanup_failed"));
     }
@@ -695,6 +787,9 @@ static int client_request(Client *client, MessageType type, const char *query)
 {
     if (client->cleanup_failed) {
         return -1;
+    }
+    if (type != MESSAGE_PING) {
+        clear_details(client);
     }
     client->consumed_count = 0;
     if (client->next_request_id == UINT64_MAX) {
@@ -808,13 +903,17 @@ io_error:
 
 static void print_help(void)
 {
-    puts("/agent [问题]  Agent 自动选择可用工具\n"
-         "/chat [问题]   模型对话，不调用工具\n"
-         "/rag [问题]    检索 Linux 手册后回答，并显示来源\n"
-         "/cmd [问题]    调用已启用的操作工具并解释结果\n"
-         "不带问题时切换模式；带问题时仅发送本次请求。能力取决于服务端配置。\n"
-         "/back 返回 Agent 模式；/help 帮助；/status 网络检查；/clear 清屏；/exit 退出\n"
-         "/list 在 CMD 模式显示操作工具说明。");
+    puts("指令        说明\n"
+         "/agent      Agent 自动选择可用工具\n"
+         "/chat       模型对话，不调用工具\n"
+         "/rag        检索 Linux 手册后回答，并显示来源\n"
+         "/cmd        调用操作工具并解释结果\n"
+         "/back       返回 Agent 模式\n"
+         "/details    查看最近任务的本地执行详情\n"
+         "/status     检查服务连接\n"
+         "/clear      清屏\n"
+         "/help       显示帮助\n"
+         "/exit       退出");
 }
 
 static int repl(Client *client, const Options *options)
@@ -930,6 +1029,9 @@ static int repl(Client *client, const Options *options)
                     memcmp(line + command_start, "/help", command_length) == 0) ||
                    (command_length == 1 && line[command_start] == '/')) {
             print_help();
+        } else if (command_length == strlen("/details") &&
+                   memcmp(line + command_start, "/details", command_length) == 0) {
+            display_details(client);
         } else if (command_length == strlen("/clear") &&
                    memcmp(line + command_start, "/clear", command_length) == 0) {
             fputs("\033[2J\033[H", stdout);
@@ -939,12 +1041,6 @@ static int repl(Client *client, const Options *options)
                 free(line);
                 return -1;
             }
-        } else if (command_length == strlen("/list") &&
-                   memcmp(line + command_start, "/list", command_length) == 0) {
-            puts(mode == CLIENT_MODE_CMD ?
-                 "命令工具：run_command(command, cwd)。工作区为本客户端启动目录。\n"
-                 "只读命令直接执行；写操作须确认后在容器中执行，并回写当前工作区。\n"
-                 "网络与凭证按单条命令单独授权；拒绝即结束整个任务。" : "请先进入 /cmd 模式。");
         } else {
             puts("未知命令，输入 /help 查看帮助。");
         }
@@ -997,6 +1093,16 @@ int main(int argc, char **argv)
     }
     if (client.approval_required) {
         result = 3;
+    }
+    if (result != 0 && !client.cleanup_failed && !client.approval_required) {
+        for (size_t index = 0; index < client.detail_count; ++index) {
+            json_object *value = client.details[index].result;
+            if (value != NULL && strcmp(json_object_get_string(
+                    json_object_object_get(value, "effect")), "none") != 0) {
+                fputs("本次已有命令执行，工作区可能已修改；请检查任务目录。\n", stderr);
+                break;
+            }
+        }
     }
     client_destroy(&client);
     if (interrupted && !options.once) {

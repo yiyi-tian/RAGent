@@ -290,7 +290,7 @@ static void inspect_command(TSNode node, Analysis *analysis)
     bool static_arguments = true;
     for (uint32_t index = 0; index < children; ++index) {
         TSNode child = ts_node_named_child(node, index);
-        if (type_is(child, "file_redirect")) {
+        if (type_is(child, "file_redirect") || type_is(child, "heredoc_redirect")) {
             continue;
         }
         if (count == 128 || (words[count] = literal(child, analysis->source)) == NULL) {
@@ -367,7 +367,7 @@ static void inspect_command(TSNode node, Analysis *analysis)
     }
     for (size_t index = 1; index < count; ++index) {
         if (policy_protected_path(words[index])) {
-            risk(analysis, 3, "涉及凭证或受保护文件，需单独授权");
+            risk(analysis, 3, "涉及受保护文件，在执行环境中不可访问");
         }
         if (strcmp(program, "find") == 0
             && (strncmp(words[index], "-exec", 5) == 0 || strncmp(words[index], "-ok", 3) == 0
@@ -405,6 +405,33 @@ static void inspect_node(TSNode node, Analysis *analysis, unsigned depth)
     const char *type = ts_node_type(node);
     if (strcmp(type, "command") == 0) {
         inspect_command(node, analysis);
+    } else if (strcmp(type, "heredoc_redirect") == 0) {
+        bool quoted = false;
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t index = 0; index < count; ++index) {
+            TSNode child = ts_node_named_child(node, index);
+            if (type_is(child, "heredoc_start")) {
+                size_t begin = ts_node_start_byte(child);
+                size_t end = ts_node_end_byte(child);
+                char quote = analysis->source[begin];
+                quoted = end >= begin + 2 && (quote == '\'' || quote == '"') &&
+                    analysis->source[end - 1] == quote;
+            }
+        }
+        if (!quoted) {
+            risk(analysis, 3, "未引用的heredoc可能包含Shell展开");
+        } else if (analysis->level < 2) {
+            risk(analysis, 2, "多行输入命令需确认后执行");
+        }
+        for (uint32_t index = 0; index < count; ++index) {
+            TSNode child = ts_node_named_child(node, index);
+            if (type_is(child, "heredoc_start") || type_is(child, "heredoc_end") ||
+                (quoted && type_is(child, "heredoc_body"))) {
+                continue;
+            }
+            inspect_node(child, analysis, depth + 1);
+        }
+        return;
     } else if (strcmp(type, "file_redirect") == 0) {
         const char *start = analysis->source + ts_node_start_byte(node);
         size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
