@@ -12,9 +12,11 @@ import os
 from aiohttp import web
 import uvloop
 from rag.services import ServiceError
-from .agent import RetrievalError, answer
+from .agent import MockModel, RetrievalError, answer
 from .errors import ModelError
 from .model import DeepSeekModel
+from .limits import model_call_limit
+from .telemetry import TrackedModel, model_metadata, telemetry_middleware
 from .retrieval import create_retriever
 
 
@@ -24,6 +26,9 @@ def create_app(
     timeout=10,
     client_commands=False,
 ):
+    model_call_limit()
+    tracked_model = TrackedModel(model if model is not None else MockModel())
+
     async def handle(request):
         try:
             data = await request.json()
@@ -54,8 +59,9 @@ def create_app(
                 data["query"],
                 data["mode"],
                 retriever=retriever,
-                model=model,
+                model=tracked_model,
                 timeout=request_timeout,
+                history=data.get("history"),
             )
         except (ValueError, KeyError, TypeError):
             return web.json_response(
@@ -82,7 +88,7 @@ def create_app(
         return web.json_response(result, dumps=partial(json.dumps, ensure_ascii=False))
 
     async def health(request):
-        return web.json_response({"alive": True})
+        return web.json_response({"alive": True, "model_info": model_metadata(model)})
 
     async def ready(request):
         commands = "client" if client_commands else "mock"
@@ -107,13 +113,13 @@ def create_app(
                     status["retrieval"] = "unavailable"
         return web.json_response(status, status=200 if status["ready"] else 503)
 
-    app = web.Application(client_max_size=1024 * 1024)
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[telemetry_middleware(model)])
     app.router.add_get("/health", health)
     app.router.add_get("/ready", ready)
     app.router.add_post("/agent", handle)
     from .tasks import install_task_route
 
-    install_task_route(app, model, retriever, timeout)
+    install_task_route(app, tracked_model, retriever, timeout)
     return app
 
 
@@ -126,6 +132,10 @@ def main():
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--workers", type=int, default=os.environ.get("RAGENT_AGENT_WORKERS", "1"))
     args = parser.parse_args()
+    try:
+        model_call_limit()
+    except ValueError as error:
+        parser.error(str(error))
     if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
         parser.error("请求总时限必须是有限正数")
     if not 1 <= args.workers <= 4:

@@ -10,6 +10,9 @@
 static char endpoint[1024];
 static unsigned timeout = 12000;
 static bool tasks_enabled;
+static json_object *model_info;
+
+static void load_model_info(void);
 typedef struct {
     unsigned char *data;
     size_t length;
@@ -24,7 +27,11 @@ int agent_http_configure(const char *url, unsigned timeout_ms)
     size_t length = strlen(url);
     tasks_enabled = length >= 6 && strcmp(url + length - 6, "/tasks") == 0;
     timeout = timeout_ms;
-    return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK ? 0 : -1;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        return -1;
+    }
+    load_model_info();
+    return 0;
 }
 
 bool agent_http_tasks_enabled(void)
@@ -48,6 +55,70 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
     buffer->length += length;
     next[buffer->length] = 0;
     return length;
+}
+
+/* 仅在线程启动前读取本地配置；网络线程只使用缓存，不访问HTTP。 */
+static void load_model_info(void)
+{
+    json_object_put(model_info);
+    model_info = NULL;
+    if (!endpoint[0]) {
+        return;
+    }
+    char target[sizeof(endpoint) + 8];
+    strcpy(target, endpoint);
+    char *path = strrchr(target, '/');
+    if (path == NULL || (strcmp(path, "/tasks") != 0 && strcmp(path, "/agent") != 0)) {
+        return;
+    }
+    strcpy(path, "/health");
+    CURL *curl = curl_easy_init();
+    if (curl == NULL) {
+        return;
+    }
+    Buffer buffer = {0};
+    curl_easy_setopt(curl, CURLOPT_URL, target);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 2000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+    CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+    json_object *body = result == CURLE_OK && status == 200
+        ? json_parse_object(buffer.data, buffer.length) : NULL;
+    json_object *info = body == NULL ? NULL : json_object_object_get(body, "model_info");
+    if (json_object_is_type(info, json_type_object)) {
+        model_info = json_object_get(info);
+    } else {
+        fputs("[WARN] 无法读取Agent模型配置，初始状态信息不可用\n", stderr);
+    }
+    json_object_put(body);
+    free(buffer.data);
+}
+
+int agent_http_add_model_info(Frame *response)
+{
+    if (model_info == NULL) {
+        return 0;
+    }
+    json_object *body = json_parse_object(response->body, response->body_length);
+    if (body == NULL) {
+        return -1;
+    }
+    json_object_object_add(body, "model_info", json_object_get(model_info));
+    const char *text = json_object_to_json_string(body);
+    unsigned char *copy = (unsigned char *)strdup(text);
+    if (copy == NULL) {
+        json_object_put(body);
+        return -1;
+    }
+    free(response->body);
+    response->body = copy;
+    response->body_length = strlen(text);
+    json_object_put(body);
+    return 0;
 }
 
 static int transfer_progress(void *context, curl_off_t download_total, curl_off_t downloaded,

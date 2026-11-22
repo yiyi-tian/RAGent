@@ -26,56 +26,121 @@ static json_object *result(const char *status, const char *text, const char *eff
     json_object_object_add(value, "status", json_object_new_string(status));
     json_object_object_add(value, "text", json_object_new_string(text));
     json_object_object_add(value, "effect", json_object_new_string(effect));
+    json_object_object_add(value, "execution", json_object_new_string("not_started"));
+    json_object_object_add(value, "output_truncated", json_object_new_boolean(false));
     return value;
 }
 
-static void show_command(
-    const char *command, const char *workspace, const char *cwd, json_object *policy)
+typedef struct {
+    const char *command;
+    json_object *policy;
+    bool checking;
+    LocalQuestion question;
+    LocalInputWait input_wait;
+    void *context;
+    int64_t deadline;
+} CommandApproval;
+
+static bool show_command(const CommandApproval *approval)
 {
-    fputs("即将执行：\n----- 命令原文开始 -----\n", stderr);
-    terminal_write(stderr, (const unsigned char *)command, strlen(command));
-    fputs("\n----- 命令原文结束 -----\n工作目录：", stderr);
-    terminal_write(stderr, (const unsigned char *)workspace, strlen(workspace));
-    fputc('/', stderr);
-    terminal_write(stderr, (const unsigned char *)cwd, strlen(cwd));
-    fprintf(stderr, "\n风险等级：%s\n可能风险：",
-        json_object_get_int(json_object_object_get(policy, "level")) == 2 ? "中" : "高");
-    json_object *risks = json_object_object_get(policy, "risks");
+    fputs(approval->checking ? "查证操作（原命令仍待确认）：\n" : "即将执行：\n", stderr);
+    if (terminal_command_write(stderr, (const unsigned char *)approval->command,
+            strlen(approval->command)) < 0) {
+        return false;
+    }
+    int level = json_object_get_int(json_object_object_get(approval->policy, "level"));
+    const char *risk = "高";
+    if (level == 1) {
+        risk = "低";
+    } else if (level == 2) {
+        risk = "中";
+    }
+    fprintf(stderr, "\n[风险：%s]", risk);
+    json_object *risks = json_object_object_get(approval->policy, "risks");
+    if (json_object_array_length(risks) == 0) {
+        fputs("只读观察", stderr);
+    }
     for (size_t index = 0; index < json_object_array_length(risks); ++index) {
         if (index > 0) {
             fputs("；", stderr);
         }
-        fputs(json_object_get_string(json_object_array_get_idx(risks, index)), stderr);
+        const char *reason = json_object_get_string(json_object_array_get_idx(risks, index));
+        if (terminal_write(stderr, (const unsigned char *)reason, strlen(reason)) < 0) {
+            return false;
+        }
     }
-    fputc('\n', stderr);
+    return fputc('\n', stderr) != EOF;
 }
 
-static bool confirm(int64_t approval_deadline, const volatile sig_atomic_t *cancelled)
+/* 原地归一化全角ASCII与中文空格，保留“是”“否”等中文输入。 */
+static void normalize_confirmation(char *line)
 {
-    while (!*cancelled) {
-        fputs("是否执行？[y/N] ", stderr);
-        if (fflush(stderr) != 0) {
-            return false;
+    unsigned char *read = (unsigned char *)line;
+    unsigned char *write = read;
+    while (*read != '\0') {
+        if (read[0] == 0xef && read[1] == 0xbc && read[2] >= 0x81 && read[2] <= 0xbf) {
+            *write++ = (unsigned char)(read[2] - 0x81 + 0x21);
+            read += 3;
+        } else if (read[0] == 0xef && read[1] == 0xbd &&
+            read[2] >= 0x80 && read[2] <= 0x9e) {
+            *write++ = (unsigned char)(read[2] - 0x80 + 0x60);
+            read += 3;
+        } else if (read[0] == 0xe3 && read[1] == 0x80 && read[2] == 0x80) {
+            *write++ = ' ';
+            read += 3;
+        } else {
+            *write++ = *read++;
         }
-        struct pollfd input = {
-            .fd = STDIN_FILENO,
-            .events = POLLIN,
-        };
-        if (poll(&input, 1, (int)command_time_left(approval_deadline, 900000)) != 1) {
-            return false;
-        }
-        char line[64];
-        if (fgets(line, sizeof(line), stdin) == NULL) {
-            return false;
-        }
+    }
+    *write = '\0';
+}
+
+/* 超长输入整行丢弃，避免剩余字节成为下一次批准；计时只排除此处的输入等待。 */
+static int confirmation_input(const CommandApproval *approval, char *line, size_t capacity)
+{
+    struct pollfd input = {
+        .fd = STDIN_FILENO,
+        .events = POLLIN,
+    };
+    if (approval->input_wait != NULL) {
+        approval->input_wait(approval->context, true);
+    }
+    int status = -1;
+    if (poll(&input, 1, (int)command_time_left(approval->deadline, 900000)) == 1 &&
+        fgets(line, (int)capacity, stdin) != NULL) {
+        status = 0;
         if (strchr(line, '\n') == NULL) {
             int byte;
             do {
                 byte = getchar();
             } while (byte != '\n' && byte != EOF);
+            status = 1;
+        }
+    }
+    if (approval->input_wait != NULL) {
+        approval->input_wait(approval->context, false);
+    }
+    return status;
+}
+
+static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t *cancelled)
+{
+    while (!*cancelled) {
+        fputs(approval->question == NULL ? "是否执行？[y/N]（输入后按回车） " :
+            "是否执行？[y/N/? 追问]（输入后按回车） ", stderr);
+        if (fflush(stderr) != 0) {
+            return false;
+        }
+        char line[64];
+        int input_status = confirmation_input(approval, line, sizeof(line));
+        if (input_status < 0) {
+            return false;
+        }
+        if (input_status > 0) {
             fputs("输入过长，请重新确认。\n", stderr);
             continue;
         }
+        normalize_confirmation(line);
         char *start = line;
         while (isspace((unsigned char)*start)) {
             ++start;
@@ -89,6 +154,15 @@ static bool confirm(int64_t approval_deadline, const volatile sig_atomic_t *canc
                 start[index] = (char)tolower((unsigned char)start[index]);
             }
         }
+        if (strcmp(start, "?") == 0 && approval->question != NULL) {
+            if (!approval->question(approval->context, approval->policy)) {
+                return false;
+            }
+            if (!show_command(approval)) {
+                return false;
+            }
+            continue;
+        }
         if (strcmp(start, "y") == 0 || strcmp(start, "yes") == 0 || strcmp(start, "是") == 0) {
             return true;
         }
@@ -96,7 +170,8 @@ static bool confirm(int64_t approval_deadline, const volatile sig_atomic_t *canc
             || strcmp(start, "否") == 0) {
             return false;
         }
-        fputs("请输入y/yes/是或n/no/否。\n", stderr);
+        fputs(approval->question == NULL ? "请输入y/yes/是或n/no/否。\n" :
+            "请输入y/yes/是、n/no/否或?追问。\n", stderr);
     }
     return false;
 }
@@ -147,9 +222,12 @@ static int execution_slot(
     return -1;
 }
 
-json_object *local_command(const char *command, int workspace, const char *cwd,
+json_object *local_command(const char *command, int workspace, const char *cwd, bool checking,
+    bool require_confirmation,
     const char *observer, const char *socket, LocalCommandOutput output, LocalTaskReady ready,
-    CommandMonitor monitor, void *context, const volatile sig_atomic_t *cancelled)
+    LocalQuestion question, LocalInputWait input_wait,
+    CommandMonitor monitor, void *context,
+    const volatile sig_atomic_t *cancelled)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
@@ -182,23 +260,38 @@ json_object *local_command(const char *command, int workspace, const char *cwd,
     }
     int level = json_object_get_int(json_object_object_get(policy, "level"));
     char image[72];
-    if (level != 1) {
-        if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-            json_object_put(policy);
-            json_object *value = result("cancelled", "需要交互确认，命令未执行", "none");
-            json_object_object_add(value, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
-            return value;
-        }
-        if (!container_resolve_image(socket, image, cancelled)) {
-            json_object_put(policy);
-            return result("failed", "命令运行环境不可用，未执行", "none");
-        }
-        show_command(command, resolved, cwd, policy);
-        bool approved = confirm(command_now_ms() + 900000, cancelled);
-        if (!approved || *cancelled || (ready != NULL && !ready(context))) {
-            json_object_put(policy);
-            return result("cancelled", "已取消，本次命令未执行。", "none");
-        }
+    if (require_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
+        json_object_put(policy);
+        json_object *value = result("cancelled", "需要交互确认，命令未执行", "none");
+        json_object_object_add(value, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
+        return value;
+    }
+    if (level != 1 && !container_resolve_image(socket, image, monitor, context, cancelled)) {
+        json_object_put(policy);
+        return result("failed", "命令运行环境不可用，未执行", "none");
+    }
+    CommandApproval approval = {
+        .command = command,
+        .policy = policy,
+        .checking = checking,
+        .question = question,
+        .input_wait = input_wait,
+        .context = context,
+        .deadline = command_now_ms() + 900000,
+    };
+    if (input_wait != NULL) {
+        input_wait(context, true);
+    }
+    bool approved = show_command(&approval);
+    if (approved && require_confirmation) {
+        approved = confirm(&approval, cancelled);
+    }
+    if (input_wait != NULL) {
+        input_wait(context, false);
+    }
+    if (!approved || *cancelled || (ready != NULL && !ready(context))) {
+        json_object_put(policy);
+        return result("cancelled", "已取消，本次命令未执行。", "none");
     }
     json_object_put(policy);
     int64_t deadline = command_now_ms() + (level == 1 ? 10000 : 120000);
@@ -234,18 +327,30 @@ json_object *local_command(const char *command, int workspace, const char *cwd,
         effect = captured.exit_code == 0 && captured.code == NULL ? "committed" : "unknown";
     }
     json_object *value = result(status == 0 ? "success" : "failed", "", effect);
+    bool truncated = captured.code != NULL &&
+        strcmp(captured.code, "COMMAND_OUTPUT_LIMIT") == 0;
     char *text = terminal_text((const unsigned char *)captured.output, captured.output_length);
     if (text == NULL) {
+        truncated = true;
         json_object_object_add(value, "text", json_object_new_string("执行输出转换失败"));
     } else {
         const char *model_text = text;
         if (strlen(text) > 65536) {
+            truncated = true;
             model_text = "命令已结束；转义后的输出超过模型文本上限，"
                          "原始结果可通过/details在本地查看";
         }
         json_object_object_add(value, "text", json_object_new_string(model_text));
         free(text);
     }
+    const char *execution = "interrupted";
+    if (captured.completed) {
+        execution = "completed";
+    } else if (level != 1 && !invoked) {
+        execution = "not_started";
+    }
+    json_object_object_add(value, "execution", json_object_new_string(execution));
+    json_object_object_add(value, "output_truncated", json_object_new_boolean(truncated));
     json_object_object_add(value, "level", json_object_new_int(level));
     json_object_object_add(value, "exit_code", json_object_new_int(captured.exit_code));
     json_object_object_add(value, "signal", json_object_new_int(captured.signal_number));

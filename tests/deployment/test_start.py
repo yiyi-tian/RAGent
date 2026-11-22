@@ -175,6 +175,10 @@ Path("restore.calls").write_text("restore")
                     time.sleep(0.05)
                 else:
                     self.fail(f"受控服务未启动，日志：\n{text}")
+                self.assertRegex(text, r"启动耗时：(?:(\d+)h)?(?:(\d+)m)?\d+s")
+                records = list((self.root / "artifacts").glob("deploy-*/startup-time.txt"))
+                self.assertEqual(len(records), 1)
+                self.assertRegex(records[0].read_text(), r"^启动耗时：.*s\n$")
                 if deploy:
                     self.assertIn("预构建知识库", text)
                     self.assertTrue((self.root / "restore.calls").exists())

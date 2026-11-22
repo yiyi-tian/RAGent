@@ -19,6 +19,7 @@ typedef struct {
     const char *code;
     int exit_code;
     int signal_number;
+    bool completed;
     size_t output_length;
     char output[COMMAND_CAPTURE_LIMIT + 1];
 } CommandResult;

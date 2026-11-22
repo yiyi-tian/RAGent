@@ -50,8 +50,9 @@ static int fixture(const char *mode)
         close(STDOUT_FILENO);
         close(STDERR_FILENO);
     } else if (strcmp(mode, "--flood") == 0) {
+        const char block[4096] = {0};
         while (true) {
-            if (write(STDOUT_FILENO, "0123456789", 10) < 0) {
+            if (write(STDOUT_FILENO, block, sizeof(block)) < 0) {
                 return 1;
             }
         }
@@ -90,10 +91,10 @@ int main(int argc, char **argv)
         };
         int status = command_run(argv[0], arguments, 250, &cancelled, &result);
         if (strcmp(modes[i], "--fail") == 0) {
-            assert(status == -1 && result.exit_code == 7);
+            assert(status == -1 && result.exit_code == 7 && result.completed);
             assert(strcmp(result.code, "COMMAND_FAILED") == 0);
         } else if (strcmp(modes[i], "--exact") == 0) {
-            assert(status == 0 && result.output_length == COMMAND_OUTPUT_LIMIT);
+            assert(status == 0 && result.output_length == COMMAND_OUTPUT_LIMIT && result.completed);
         } else if (strcmp(modes[i], "--environment") == 0) {
             assert(status == 0 && strcmp(result.output, "missing\n") == 0);
         } else {
@@ -102,6 +103,7 @@ int main(int argc, char **argv)
                                        ? "COMMAND_OUTPUT_LIMIT"
                                        : "COMMAND_TIMEOUT";
             assert(status == -1 && strcmp(result.code, expected) == 0);
+            assert(!result.completed);
         }
         if (strcmp(modes[i], "--descendant") == 0) {
             pid_t descendant = (pid_t)strtol(result.output, NULL, 10);

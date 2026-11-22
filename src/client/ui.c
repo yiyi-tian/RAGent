@@ -1,0 +1,621 @@
+#define _GNU_SOURCE
+#include "client/ui.h"
+#include "client/transport.h"
+#include "client/terminal.h"
+#include <inttypes.h>
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <readline/history.h>
+#include <readline/readline.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static ClientUI *editing_ui;
+
+static void display_command_detail(const CommandDetail *detail, size_t number)
+{
+    printf("命令 %zu（任务 %" PRIu64 "）：\n", number, detail->task_number);
+    terminal_write(stdout, (const unsigned char *)detail->query, strlen(detail->query));
+    fputc('\n', stdout);
+    terminal_command_write(stdout, (const unsigned char *)detail->command, strlen(detail->command));
+    fputc('\n', stdout);
+    if (detail->result != NULL) {
+        printf("状态：%s；实际影响：%s\n",
+            json_object_get_string(json_object_object_get(detail->result, "status")),
+            json_object_get_string(json_object_object_get(detail->result, "effect")));
+    }
+    if (detail->capture_failed) {
+        puts("本地输出缓存不足，无法展示完整详情。");
+    }
+    if (detail->length > 0) {
+        terminal_write(stdout, detail->output, detail->length);
+        if (detail->output[detail->length - 1] != '\n') {
+            fputc('\n', stdout);
+        }
+    } else if (detail->result != NULL) {
+        const char *text = json_object_get_string(json_object_object_get(detail->result, "text"));
+        terminal_write(stdout, (const unsigned char *)text, strlen(text));
+        fputc('\n', stdout);
+    }
+}
+
+/* 按UTF-8字符边界截取单行摘要，避免半个汉字或换行打乱记录列表。 */
+static void display_summary(const char *text, size_t limit)
+{
+    size_t end = 0;
+    size_t characters = 0;
+    while (text[end] != '\0') {
+        if (((unsigned char)text[end] & 0xc0) != 0x80) {
+            if (characters == limit) {
+                break;
+            }
+            ++characters;
+        }
+        ++end;
+    }
+    char *summary = strndup(text, end);
+    if (summary == NULL) {
+        fputs("（摘要不可用）", stdout);
+        return;
+    }
+    for (size_t index = 0; index < end; ++index) {
+        if (summary[index] == '\n' || summary[index] == '\r' || summary[index] == '\t') {
+            summary[index] = ' ';
+        }
+    }
+    terminal_write(stdout, (const unsigned char *)summary, end);
+    free(summary);
+    if (text[end] != '\0') {
+        fputs("…", stdout);
+    }
+}
+
+static const char *detail_status(const CommandDetail *detail)
+{
+    if (detail->result == NULL) {
+        return "未完成";
+    }
+    const char *status = json_object_get_string(json_object_object_get(detail->result, "status"));
+    if (strcmp(status, "success") == 0) {
+        return "成功";
+    }
+    if (strcmp(status, "cancelled") == 0) {
+        return "已取消";
+    }
+    return "失败";
+}
+
+static void display_details(const Client *client, const char *argument, size_t length)
+{
+    const size_t count = client_command_count(client);
+    if (count == 0) {
+        puts("本次会话没有本地执行记录。");
+        return;
+    }
+    char *option = strndup(argument, length);
+    if (option == NULL) {
+        fputs("无法读取详情参数。\n", stderr);
+        return;
+    }
+    size_t page = (count - 1) / 10 + 1;
+    bool listing = length == 0;
+    size_t number = count;
+    bool valid = true;
+    if (length > 0 && strcmp(option, "--last") != 0) {
+        char *value = option;
+        if (strncmp(value, "--page", 6) == 0 && isspace((unsigned char)value[6])) {
+            listing = true;
+            value += 6;
+            while (isspace((unsigned char)*value)) {
+                ++value;
+            }
+        }
+        char *end;
+        errno = 0;
+        uintmax_t parsed = strtoumax(value, &end, 10);
+        valid = isdigit((unsigned char)*value) && *end == '\0' &&
+            errno != ERANGE && parsed > 0 && parsed <= SIZE_MAX;
+        if (valid) {
+            if (listing) {
+                page = (size_t)parsed;
+            } else {
+                number = (size_t)parsed;
+            }
+        }
+    }
+    free(option);
+    if (!valid) {
+        puts("用法：/details | /details 编号 | /details --last | /details --page 页码");
+        return;
+    }
+    if (!listing) {
+        if (number > count) {
+            printf("记录不存在；当前编号范围为1至%zu。\n", count);
+            return;
+        }
+        display_command_detail(client_command_detail(client, number - 1), number);
+        return;
+    }
+    size_t pages = (count - 1) / 10 + 1;
+    if (page > pages) {
+        printf("页码不存在；共%zu页。\n", pages);
+        return;
+    }
+    printf("本次会话的本地执行记录（第%zu/%zu页，共%zu条）：\n", page, pages, count);
+    puts("编号  任务 / 问题 | 命令摘要 | 结果");
+    size_t start = (page - 1) * 10;
+    size_t end = count - start > 10 ? start + 10 : count;
+    for (size_t index = start; index < end; ++index) {
+        const CommandDetail *detail = client_command_detail(client, index);
+        printf("%zu  [任务%" PRIu64 "] ", index + 1, detail->task_number);
+        display_summary(detail->query, 20);
+        fputs(" | ", stdout);
+        display_summary(detail->command, 32);
+        printf(" | %s\n", detail_status(detail));
+    }
+    puts("/details 编号查看完整命令与输出；--page 页码翻页；--last查看最近一条。");
+}
+
+static int input_event(void)
+{
+    if (*editing_ui->interrupted) {
+        rl_replace_line("", 0);
+        rl_done = 1;
+    }
+    return 0;
+}
+
+static bool terminal_style(void)
+{
+    const char *term = getenv("TERM");
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && term != NULL &&
+           strcmp(term, "dumb") != 0 && getenv("NO_COLOR") == NULL;
+}
+
+static int insert_input_newline(int count, int key)
+{
+    (void)count;
+    (void)key;
+    return rl_insert_text("\n");
+}
+
+static int configure_input(void)
+{
+    /* Readline准备TTY时会按终端配置重新绑定Ctrl+U，须在准备完成后设置。 */
+    rl_bind_key(21, rl_kill_full_line);
+    rl_bind_key('\t', rl_insert);
+    /* 兼容终端快捷键映射、CSI-u及xterm扩展键编码；普通Enter仍提交。 */
+    rl_bind_keyseq("\033\r", insert_input_newline);
+    rl_bind_keyseq("\033\n", insert_input_newline);
+    rl_bind_keyseq("\033[13;2u", insert_input_newline);
+    rl_bind_keyseq("\033[27;2;13~", insert_input_newline);
+    return 0;
+}
+
+void client_ui_clear_wait(ClientUI *ui)
+{
+    if (ui->wait_visible) {
+        fputs("\r\033[2K", stderr);
+        fflush(stderr);
+        ui->wait_visible = false;
+    }
+}
+
+static void update_wait(ClientUI *ui, const char *phase)
+{
+    if (ui->request_start_ms < 0 || ui->input_waiting) {
+        return;
+    }
+    int64_t now = client_monotonic_ms();
+    if (now < 0 || (ui->wait_visible && now - ui->last_wait_update_ms < 200)) {
+        return;
+    }
+    const char symbols[] = "|/-\\";
+    int64_t elapsed = now - ui->request_start_ms - ui->input_wait_ms;
+    unsigned step = (unsigned)(elapsed / 200) % 4;
+    char duration[32];
+    terminal_format_duration(elapsed, duration);
+    fprintf(stderr, "\r\033[2K%c %s %s（Ctrl+C 取消当前任务）",
+        symbols[step], phase, duration);
+    fflush(stderr);
+    ui->wait_visible = true;
+    ui->last_wait_update_ms = now;
+}
+
+int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType request_type)
+{
+    client_ui_clear_wait(ui);
+    json_object *body = json_parse_object(frame->body, frame->body_length);
+    if (body == NULL) {
+        fprintf(stderr, "服务端返回非法JSON响应\n");
+        return -1;
+    }
+    if (frame->type == MESSAGE_ERROR) {
+        json_object *code = NULL;
+        json_object *message = NULL;
+        if (!json_object_object_get_ex(body, "code", &code) ||
+            !json_object_is_type(code, json_type_string) ||
+            !json_object_object_get_ex(body, "message", &message) ||
+            !json_object_is_type(message, json_type_string)) {
+            json_object_put(body);
+            fprintf(stderr, "非法错误响应\n");
+            return -1;
+        }
+        terminal_write(stderr, (const unsigned char *)json_object_get_string(code),
+                       (size_t)json_object_get_string_len(code));
+        fputs(": ", stderr);
+        terminal_write(stderr, (const unsigned char *)json_object_get_string(message),
+                       (size_t)json_object_get_string_len(message));
+        fputc('\n', stderr);
+        json_object_put(body);
+        return 1;
+    }
+    if (request_type == MESSAGE_PING && frame->type == MESSAGE_PONG) {
+        json_object_put(body);
+        return 0;
+    }
+    if (request_type == MESSAGE_PING || frame->type != MESSAGE_RESPONSE) {
+        json_object_put(body);
+        fprintf(stderr, "非法响应类型\n");
+        return -1;
+    }
+    json_object *text = NULL;
+    json_object *sources = NULL;
+    if (!json_object_object_get_ex(body, "text", &text) ||
+        !json_object_is_type(text, json_type_string) ||
+        !json_object_object_get_ex(body, "sources", &sources) ||
+        !json_object_is_type(sources, json_type_array)) {
+        json_object_put(body);
+        fprintf(stderr, "非法成功响应\n");
+        return -1;
+    }
+    for (size_t index = 0; index < json_object_array_length(sources); ++index) {
+        json_object *source = json_object_array_get_idx(sources, index);
+        json_object *name = NULL;
+        json_object *chunk_id = NULL;
+        json_object *excerpt = NULL;
+        json_object *score = NULL;
+        if (!json_object_is_type(source, json_type_object) ||
+            !json_object_object_get_ex(source, "source", &name) ||
+            !json_object_is_type(name, json_type_string) ||
+            !json_object_object_get_ex(source, "chunk_id", &chunk_id) ||
+            !json_object_is_type(chunk_id, json_type_string) ||
+            !json_object_object_get_ex(source, "text", &excerpt) ||
+            !json_object_is_type(excerpt, json_type_string) ||
+            !json_object_object_get_ex(source, "score", &score) ||
+            !(json_object_is_type(score, json_type_double) ||
+              json_object_is_type(score, json_type_int)) ||
+            !isfinite(json_object_get_double(score))) {
+            json_object_put(body);
+            fprintf(stderr, "非法检索来源\n");
+            return -1;
+        }
+    }
+    terminal_write(stdout, (const unsigned char *)json_object_get_string(text),
+                   (size_t)json_object_get_string_len(text));
+    putchar('\n');
+    for (size_t index = 0; index < json_object_array_length(sources); ++index) {
+        json_object *source = json_object_array_get_idx(sources, index);
+        json_object *name = json_object_object_get(source, "source");
+        json_object *chunk = json_object_object_get(source, "chunk_id");
+        fputs("来源：", stdout);
+        terminal_write(stdout, (const unsigned char *)json_object_get_string(name),
+                       (size_t)json_object_get_string_len(name));
+        fputs(" [", stdout);
+        terminal_write(stdout, (const unsigned char *)json_object_get_string(chunk),
+                       (size_t)json_object_get_string_len(chunk));
+        fputs("]\n", stdout);
+    }
+    json_object_put(body);
+    return 0;
+}
+
+static void print_help(void)
+{
+    puts("指令          说明\n"
+         "/agent        Agent 自动选择可用工具\n"
+         "/chat         模型对话，可自主联网，不操作工作区\n"
+         "/rag          检索 Linux 手册后回答，并显示来源\n"
+         "/cmd          调用操作工具并解释结果\n"
+         "/back         返回 Agent 模式\n"
+         "/details      查看本次会话的本地执行记录\n"
+         "/permissions  切换执行权限：逐项确认 / 自动执行\n"
+         "/status       查看会话、模型用量和执行权限\n"
+         "/clear        清屏\n"
+         "/help         显示帮助\n"
+         "/exit         退出\n"
+         "\n"
+         "按键        操作\n"
+         "Ctrl+U      清空整行输入\n"
+         "Ctrl+C      取消当前输入或任务，返回提示符\n"
+         "Ctrl+D      输入为空时退出\n"
+         "\n使用说明\n"
+         "直接输入问题使用当前模式；默认Agent模式自动选择工具。\n"
+         "工作区是启动客户端时所在的目录；更换工作区需退出后在新目录启动。\n"
+         "命令确认：y/yes/是执行，n/no/否或空行取消；输入?可先追问。\n"
+         "默认逐项确认；/permissions切换执行权限，仅本次会话有效，重新启动后恢复默认。\n"
+         "工具中间输出默认隐藏；/details列摘要，/details 编号查看完整命令和输出。\n"
+         "每页10条，默认最近一页；/details --page 页码翻页，--last查看最近一条。");
+}
+
+int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
+    const char *workspace)
+{
+    puts("\n"
+         "  ____      _    ____            _   \n"
+         " |  _ \\    / \\  / ___| ___ _ __ | |_ \n"
+         " | |_) |  / _ \\| |  _ / _ \\ '_ \\| __|\n"
+         " |  _ <  / ___ \\ |_| |  __/ | | | |_ \n"
+         " |_| \\_\\/_/   \\_\\____|\\___|_| |_|\\__|\n");
+    printf("连接地址 %s:%u，默认使用 agent 模式；输入 /help 查看帮助。\n",
+           options->host,
+           options->port);
+    if (options->local_policy) {
+        fputs("工作目录：", stdout);
+        terminal_write(stdout, (const unsigned char *)workspace, strlen(workspace));
+        fputc('\n', stdout);
+    }
+    editing_ui = ui;
+    ClientMode mode = CLIENT_MODE_AGENT;
+    const bool interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    if (interactive) {
+        rl_catch_signals = 0;
+        rl_event_hook = input_event;
+        rl_pre_input_hook = configure_input;
+        rl_initialize();
+        using_history();
+        stifle_history(100);
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    while (true) {
+        ssize_t length;
+        if (interactive) {
+            char prompt[96];
+            snprintf(prompt, sizeof(prompt), terminal_style() ?
+                "\n\001\033[1;38;2;102;204;255m\002%s> \001\033[0m\002" :
+                "\n%s> ", client_mode_name(mode));
+            free(line);
+            line = readline(prompt);
+            if (*editing_ui->interrupted) {
+                *ui->interrupted = 0;
+                free(line);
+                line = NULL;
+                clearerr(stdin);
+                continue;
+            }
+            if (line == NULL) {
+                break;
+            }
+            length = (ssize_t)strlen(line);
+            if (length > 0) {
+                add_history(line);
+            }
+        } else {
+            printf("%s> ", client_mode_name(mode));
+            fflush(stdout);
+            length = getline(&line, &capacity, stdin);
+            if (length < 0) {
+                break;
+            }
+        }
+        size_t input_start = 0;
+        size_t input_end = (size_t)length;
+        while (input_start < input_end && strchr(" \t\r\n", line[input_start]) != NULL) {
+            ++input_start;
+        }
+        while (input_end > input_start && strchr(" \t\r\n", line[input_end - 1]) != NULL) {
+            --input_end;
+        }
+        if (input_start == input_end) {
+            continue;
+        }
+        if (line[input_start] != '/') {
+            size_t query_length = (size_t)length;
+            if (!interactive && line[query_length - 1] == '\n') {
+                --query_length;
+            }
+            char *query = strndup(line, query_length);
+            if (query == NULL) {
+                break;
+            }
+            const int result = client_interactive_request(
+                client, options, client_mode_message_type(mode), query);
+            free(query);
+            if (result < 0) {
+                free(line);
+                return -1;
+            }
+            continue;
+        }
+
+        const size_t command_start = input_start;
+        size_t command_end = command_start;
+        while (command_end < input_end && line[command_end] != ' ' && line[command_end] != '\t') {
+            ++command_end;
+        }
+        size_t argument_start = command_end;
+        while (argument_start < input_end &&
+               (line[argument_start] == ' ' || line[argument_start] == '\t')) {
+            ++argument_start;
+        }
+        const char *argument = line + argument_start;
+        const size_t argument_length = input_end - argument_start;
+        const size_t command_length = command_end - command_start;
+        struct {
+            const char *name;
+            ClientMode mode;
+        } commands[] = {
+            {"/agent", CLIENT_MODE_AGENT},
+            {"/chat", CLIENT_MODE_CHAT},
+            {"/rag", CLIENT_MODE_RAG},
+            {"/cmd", CLIENT_MODE_CMD},
+        };
+        bool mode_command = false;
+        for (size_t index = 0; index < sizeof(commands) / sizeof(commands[0]); ++index) {
+            if (strlen(commands[index].name) != command_length ||
+                memcmp(line + command_start, commands[index].name, command_length) != 0) {
+                continue;
+            }
+            mode_command = true;
+            if (argument_length == 0) {
+                mode = commands[index].mode;
+            } else {
+                char *query = strndup(argument, argument_length);
+                if (query == NULL) {
+                    free(line);
+                    return -1;
+                }
+                const int result =
+                    client_interactive_request(client, options,
+                        client_mode_message_type(commands[index].mode), query);
+                free(query);
+                if (result < 0) {
+                    free(line);
+                    return -1;
+                }
+            }
+            break;
+        }
+        if (mode_command) {
+            continue;
+        }
+        if (command_length == strlen("/details") &&
+            memcmp(line + command_start, "/details", command_length) == 0) {
+            display_details(client, argument, argument_length);
+            continue;
+        }
+        if (argument_length > 0) {
+            puts("此命令不接受参数。");
+            continue;
+        }
+        const size_t command_length_exit = strlen("/exit");
+        if (command_length == command_length_exit &&
+            memcmp(line + command_start, "/exit", command_length) == 0) {
+            break;
+        }
+        if (command_length == strlen("/back") &&
+            memcmp(line + command_start, "/back", command_length) == 0) {
+            mode = CLIENT_MODE_AGENT;
+        } else if (command_length == strlen("/permissions") &&
+                   memcmp(line + command_start, "/permissions", command_length) == 0) {
+            bool required = client_toggle_permissions(client);
+            puts(required ? "当前执行权限：逐项确认（本次会话有效）" :
+                "当前执行权限：自动执行（本次会话有效）");
+        } else if ((command_length == strlen("/help") &&
+                    memcmp(line + command_start, "/help", command_length) == 0) ||
+                   (command_length == 1 && line[command_start] == '/')) {
+            print_help();
+        } else if (command_length == strlen("/clear") &&
+                   memcmp(line + command_start, "/clear", command_length) == 0) {
+            fputs("\033[2J\033[H", stdout);
+        } else if (command_length == strlen("/status") &&
+                   memcmp(line + command_start, "/status", command_length) == 0) {
+            if (client_interactive_request(client, options, MESSAGE_PING, "") < 0) {
+                free(line);
+                return -1;
+            }
+        } else {
+            puts("未知命令，输入 /help 查看帮助。");
+        }
+    }
+    free(line);
+    if (interactive) {
+        clear_history();
+        rl_event_hook = NULL;
+        rl_pre_input_hook = NULL;
+        editing_ui = NULL;
+    }
+    return 0;
+}
+
+char *client_ui_question(ClientUI *ui)
+{
+    ClientUI *previous = editing_ui;
+    rl_hook_func_t *event = rl_event_hook;
+    rl_hook_func_t *input = rl_pre_input_hook;
+    int signals = rl_catch_signals;
+    editing_ui = ui;
+    rl_catch_signals = 0;
+    rl_event_hook = input_event;
+    rl_pre_input_hook = configure_input;
+    rl_initialize();
+    client_ui_input_wait(ui, true);
+    char *question = readline("\n追问> ");
+    client_ui_input_wait(ui, false);
+    rl_event_hook = event;
+    rl_pre_input_hook = input;
+    rl_catch_signals = signals;
+    editing_ui = previous;
+    return question;
+}
+
+bool client_ui_animation_enabled(void)
+{
+    const char *term = getenv("TERM");
+    return isatty(STDERR_FILENO) && isatty(STDOUT_FILENO) && term != NULL &&
+        strcmp(term, "dumb") != 0;
+}
+
+void client_ui_progress(void *context, const char *phase)
+{
+    ClientUI *ui = context;
+    if (phase == NULL) {
+        client_ui_clear_wait(ui);
+    } else {
+        update_wait(ui, phase);
+    }
+}
+
+void client_ui_input_wait(ClientUI *ui, bool waiting)
+{
+    if (ui->input_waiting == waiting) {
+        return;
+    }
+    int64_t now = client_monotonic_ms();
+    if (waiting) {
+        client_ui_clear_wait(ui);
+        ui->input_started_ms = now;
+    } else if (now >= ui->input_started_ms && ui->input_started_ms >= 0) {
+        ui->input_wait_ms += now - ui->input_started_ms;
+    }
+    ui->input_waiting = waiting;
+}
+
+void client_ui_request_begin(ClientUI *ui, MessageType type)
+{
+    ui->input_wait_ms = 0;
+    ui->input_waiting = false;
+    ui->started_ms = client_monotonic_ms();
+    ui->timed = type != MESSAGE_PING && isatty(STDOUT_FILENO);
+    const char *term = getenv("TERM");
+    ui->request_start_ms = ui->timed && isatty(STDERR_FILENO) && term != NULL &&
+        strcmp(term, "dumb") != 0 ? ui->started_ms : -1;
+    ui->last_wait_update_ms = -1;
+    update_wait(ui, "等待服务响应");
+}
+
+void client_ui_request_end(ClientUI *ui)
+{
+    client_ui_clear_wait(ui);
+    ui->request_start_ms = -1;
+    int64_t finished = client_monotonic_ms();
+    if (ui->timed && ui->started_ms >= 0 && finished >= ui->started_ms) {
+        char duration[32];
+        terminal_format_duration(finished - ui->started_ms - ui->input_wait_ms, duration);
+        printf("\n总耗时：%s\n", duration);
+        fflush(stdout);
+    }
+}
+
+void client_ui_answer_header(MessageType type)
+{
+    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && type != MESSAGE_PING) {
+        fputs(terminal_style() ? "\n\033[1;38;2;57;197;187mRAGent\033[0m\n" :
+            "\nRAGent\n", stdout);
+        fflush(stdout);
+    }
+}

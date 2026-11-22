@@ -16,6 +16,21 @@ static void stop(int number)
     cancelled = 1;
 }
 
+typedef struct {
+    unsigned updates;
+    unsigned cancelled_updates;
+} Progress;
+
+static bool update_progress(void *context)
+{
+    Progress *progress = context;
+    ++progress->updates;
+    if (cancelled) {
+        ++progress->cancelled_updates;
+    }
+    return !cancelled;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -37,9 +52,13 @@ int main(int argc, char **argv)
         close(root);
         return 2;
     }
+    Progress progress = {0};
     int status = container_command(
-        argv[2], root, ".", argv[3], NULL, 0, NULL, NULL, &cancelled, outcome);
+        argv[2], root, ".", argv[3], NULL, 0, update_progress, &progress, &cancelled, outcome);
     json_object *result = json_object_new_object();
+    json_object_object_add(result, "updates", json_object_new_int64(progress.updates));
+    json_object_object_add(result, "cancelled_updates",
+        json_object_new_int64(progress.cancelled_updates));
     json_object_object_add(result, "status", json_object_new_int(status));
     json_object_object_add(result, "invoked", json_object_new_boolean(outcome->invoked));
     json_object_object_add(
@@ -47,6 +66,8 @@ int main(int argc, char **argv)
     json_object_object_add(result,
         "output",
         json_object_new_string_len(outcome->command.output, (int)outcome->command.output_length));
+    json_object_object_add(result, "completed",
+        json_object_new_boolean(outcome->command.completed));
     json_object_object_add(result, "exit_code", json_object_new_int(outcome->command.exit_code));
     puts(json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN));
     json_object_put(result);

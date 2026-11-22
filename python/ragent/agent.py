@@ -1,4 +1,4 @@
-"""每请求独立的对话与检索编排；客户端命令提案由tasks模块处理。"""
+"""每请求独立编排，可接收会话摘要；客户端命令提案由tasks模块处理。"""
 
 import asyncio
 import logging
@@ -11,6 +11,10 @@ from pydantic import BaseModel
 from rag.search import MAX_QUERY_LENGTH
 from rag.runtime import REQUEST_STATE, RequestExpired, RequestState
 from .errors import ModelError
+from .history import history_messages
+from .prompts import mode_instruction
+from .native_web import NATIVE_WEB_TOOLS, answer_text, response_web_context
+from .limits import FINAL_INSTRUCTION, model_call_limit
 
 if TYPE_CHECKING:
     from .model import Model
@@ -63,7 +67,7 @@ class MockModel:
             return AIMessage(content="模拟回答：" + "；".join(tool_results))
 
         query = ""
-        for message in messages:
+        for message in reversed(messages):
             if isinstance(message, HumanMessage):
                 query = message.content
                 break
@@ -101,8 +105,9 @@ async def answer(
     mode: str,
     model: "Model | None" = None,
     timeout: float = 10,
-    rounds: int = 4,
+    rounds: int | None = None,
     retriever=None,
+    history: list | None = None,
 ) -> dict:
     """执行独立请求，返回 text、sources 和 actions；输入非法时抛出 ValueError。"""
     if (
@@ -111,13 +116,20 @@ async def answer(
         or not query.strip()
     ):
         raise ValueError("模式或 query 非法")
+    rounds = model_call_limit() if rounds is None else rounds
+    if type(rounds) is not int or not 1 <= rounds <= 16:
+        raise ValueError("模型调用上限须为1至16")
     allowed = {
-        "chat": [],
+        "chat": list(NATIVE_WEB_TOOLS),
         "rag": [],
         "cmd": ["diagnose"],
         "agent": ["search_linux_manual", "diagnose"],
     }[mode]
-    messages: list[BaseMessage] = [HumanMessage(content=query)]
+    messages: list[BaseMessage] = [
+        SystemMessage(content=mode_instruction(mode)),
+        *history_messages(history, restore_web=mode != "rag"),
+    ]
+    messages.append(HumanMessage(content=query))
     sources = []
     actions = []
     selected_model = model or MockModel()
@@ -178,12 +190,26 @@ async def answer(
                 messages.append(HumanMessage(content="检索结果：" + result))
                 messages.append(SystemMessage(content=RETRIEVAL_INSTRUCTION))
                 evidence_instruction_added = True
-            for _ in range(rounds):
-                response = await selected_model.ainvoke(messages, allowed)
+            for index in range(rounds):
+                closing = mode != "chat" and index == rounds - 1
+                if closing:
+                    messages.append(SystemMessage(content=FINAL_INSTRUCTION))
+                response = await selected_model.ainvoke(messages, [] if closing else allowed)
                 messages.append(response)
                 if not response.tool_calls:
-                    return {"text": response.content, "sources": sources, "actions": actions}
-                if len(response.tool_calls) > 4:
+                    result = {"text": answer_text(response), "sources": sources, "actions": actions}
+                    context = response_web_context(response)
+                    if context is not None:
+                        result["web_context"] = context
+                    return result
+                if mode in ("chat", "rag"):
+                    scope = "CHAT普通对话" if mode == "chat" else "RAG手册问答"
+                    return {
+                        "text": f"当前是{scope}模式，不能操作工作区。请用/agent或/cmd发送操作任务。",
+                        "sources": sources,
+                        "actions": actions,
+                    }
+                if closing or len(response.tool_calls) > 4:
                     break
                 ids = [c["id"] for c in response.tool_calls]
                 if len(set(ids)) != len(ids):

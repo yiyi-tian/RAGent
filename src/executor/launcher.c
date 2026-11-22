@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 int main(int argc, char **argv)
@@ -7,8 +8,8 @@ int main(int argc, char **argv)
     if (argc != 2) {
         return 2;
     }
-    /* 固定环境，不继承Docker客户端或宿主机凭证；用户安装的依赖保留在工作区。 */
-    char *environment[] = {
+    /* 固定业务环境，仅保留容器中显式设置的代理；不继承其他凭证。 */
+    char *environment[12] = {
         "PATH=/usr/local/bin:/usr/bin:/bin",
         "HOME=/root",
         "LC_ALL=C.UTF-8",
@@ -18,6 +19,26 @@ int main(int argc, char **argv)
         "PYTHONUSERBASE=/workspace/.ragent-packages/python",
         NULL,
     };
+    const char *proxy_names[] = {
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+    };
+    size_t count = 0;
+    while (environment[count] != NULL) {
+        ++count;
+    }
+    for (size_t index = 0; index < 4; ++index) {
+        size_t length = strlen(proxy_names[index]);
+        for (char **entry = environ; *entry != NULL; ++entry) {
+            if (strncmp(*entry, proxy_names[index], length) == 0 && (*entry)[length] == '=') {
+                environment[count++] = *entry;
+                break;
+            }
+        }
+    }
+    environment[count] = NULL;
     char *command[] = {
         "bash",
         "--noprofile",

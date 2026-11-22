@@ -38,6 +38,40 @@ static int append(Arguments *arguments, const char *text)
     return 0;
 }
 
+/* 仅传入显式配置的命令代理，不继承宿主机的其他环境变量。 */
+static int append_proxy_environment(Arguments *arguments)
+{
+    const char *settings[] = {
+        "RAGENT_COMMAND_HTTP_PROXY",
+        "RAGENT_COMMAND_HTTPS_PROXY",
+    };
+    const char *names[][2] = {
+        {"HTTP_PROXY", "http_proxy"},
+        {"HTTPS_PROXY", "https_proxy"},
+    };
+    for (size_t index = 0; index < 2; ++index) {
+        const char *value = getenv(settings[index]);
+        if (value == NULL || value[0] == '\0') {
+            continue;
+        }
+        for (size_t variant = 0; variant < 2; ++variant) {
+            char *entry = NULL;
+            if (asprintf(&entry, "%s=%s", names[index][variant], value) < 0) {
+                return -1;
+            }
+            int status = append(arguments, "--env");
+            if (status == 0) {
+                status = append(arguments, entry);
+            }
+            free(entry);
+            if (status != 0) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void destroy_arguments(Arguments *arguments)
 {
     for (size_t index = 0; index < arguments->count; ++index) {
@@ -49,6 +83,8 @@ static int docker(const char *socket,
     char *const command[],
     unsigned timeout,
     int64_t deadline,
+    CommandMonitor monitor,
+    void *context,
     const volatile sig_atomic_t *cancelled,
     CommandResult *result)
 {
@@ -65,17 +101,36 @@ static int docker(const char *socket,
         }
         argv[used++] = command[index];
     }
-    return command_capture("/usr/bin/docker",
+    return command_capture_monitored("/usr/bin/docker",
         argv,
         NULL,
         0,
         65536,
         command_time_left(deadline, timeout),
+        -1,
+        monitor,
+        context,
         cancelled,
         result);
 }
 
-static bool rootless(const char *socket, int64_t deadline, const volatile sig_atomic_t *cancelled)
+typedef struct {
+    CommandMonitor monitor;
+    void *context;
+} CleanupProgress;
+
+/* 清理仍刷新界面，但连接断开或用户取消不得提前打断容器回收。 */
+static bool cleanup_progress(void *context)
+{
+    CleanupProgress *progress = context;
+    if (progress->monitor != NULL) {
+        progress->monitor(progress->context);
+    }
+    return true;
+}
+
+static bool rootless(const char *socket, int64_t deadline, CommandMonitor monitor,
+    void *context, const volatile sig_atomic_t *cancelled)
 {
     struct stat info;
     if (stat(socket, &info) != 0 || !S_ISSOCK(info.st_mode) || info.st_uid != getuid()
@@ -84,7 +139,7 @@ static bool rootless(const char *socket, int64_t deadline, const volatile sig_at
     }
     CommandResult result;
     char *command[] = { "info", "--format", "{{json .}}", NULL };
-    if (docker(socket, command, 5000, deadline, cancelled, &result) != 0) {
+    if (docker(socket, command, 5000, deadline, monitor, context, cancelled, &result) != 0) {
         return false;
     }
     json_object *object
@@ -222,9 +277,10 @@ static int masks(Arguments *arguments,
 }
 
 bool container_resolve_image(
-    const char *socket, char image[72], const volatile sig_atomic_t *cancelled)
+    const char *socket, char image[72], CommandMonitor monitor, void *context,
+    const volatile sig_atomic_t *cancelled)
 {
-    if (!rootless(socket, 0, cancelled)) {
+    if (!rootless(socket, 0, monitor, context, cancelled)) {
         return false;
     }
     CommandResult result;
@@ -236,7 +292,7 @@ bool container_resolve_image(
         "{{.Id}}",
         NULL,
     };
-    if (docker(socket, inspect, 5000, 0, cancelled, &result) != 0) {
+    if (docker(socket, inspect, 5000, 0, monitor, context, cancelled, &result) != 0) {
         return false;
     }
     result.output[strcspn(result.output, "\r\n")] = '\0';
@@ -273,7 +329,7 @@ int container_command(const char *command,
     if (deadline <= 0) {
         deadline = command_now_ms() + 120000;
     }
-    if (!rootless(socket, deadline, cancelled)) {
+    if (!rootless(socket, deadline, monitor, context, cancelled)) {
         return failed(result, "rootless隔离、seccomp或cgroup不可用，未执行");
     }
     struct stat root;
@@ -321,7 +377,7 @@ int container_command(const char *command,
         "{{.Id}}",
         NULL,
     };
-    if (docker(socket, inspect, 5000, deadline, cancelled, &captured) != 0) {
+    if (docker(socket, inspect, 5000, deadline, monitor, context, cancelled, &captured) != 0) {
         return failed(result, "命令运行镜像不可用，请先部署，未执行");
     }
     captured.output[strcspn(captured.output, "\r\n")] = '\0';
@@ -435,6 +491,9 @@ int container_command(const char *command,
     }
     free(source);
     if (status == 0) {
+        status = append_proxy_environment(&create);
+    }
+    if (status == 0) {
         status = masks(&create, workspace, "", empty, blocked, &trusted, 0);
     }
     if (status != 0) {
@@ -479,7 +538,8 @@ int container_command(const char *command,
         failed(result, "无法完成本次授权与隔离配置，未执行");
         goto cleanup;
     }
-    status = docker(socket, create.values, 120000, deadline, cancelled, &captured);
+    status = docker(socket, create.values, 120000, deadline,
+        monitor, context, cancelled, &captured);
     destroy_arguments(&create);
     if (status != 0) {
         failed(result, "容器创建失败，未执行");
@@ -487,7 +547,7 @@ int container_command(const char *command,
     }
     // 准备阶段共用请求剩余时限，避免冷启动被额外的10秒上限提前中断。
     char *start[] = { "start", name, NULL };
-    if (docker(socket, start, 120000, deadline, cancelled, &captured) != 0) {
+    if (docker(socket, start, 120000, deadline, monitor, context, cancelled, &captured) != 0) {
         failed(result, "容器启动失败，未执行");
         status = -1;
         goto cleanup;
@@ -504,7 +564,7 @@ int container_command(const char *command,
                         "ok=ok and (p/'cpu.max').read_text().strip()=='100000 100000'\n"
                         "print(json.dumps({'ok':bool(ok),'device':s.st_dev,'inode':s.st_ino}))\n";
     char *check[] = { "exec", name, "/usr/bin/python3", "-I", "-S", "-c", (char *)probe, NULL };
-    if (docker(socket, check, 120000, deadline, cancelled, &captured) != 0) {
+    if (docker(socket, check, 120000, deadline, monitor, context, cancelled, &captured) != 0) {
         failed(result, "隔离探针不可用，未执行");
         status = -1;
         goto cleanup;
@@ -561,10 +621,16 @@ int container_command(const char *command,
         result);
 cleanup: {
     volatile sig_atomic_t cleanup_cancelled = 0;
+    CleanupProgress progress = {
+        .monitor = monitor,
+        .context = context,
+    };
     char *remove[] = { "rm", "--force", name, NULL };
-    if (docker(socket, remove, 15000, 0, &cleanup_cancelled, &captured) != 0) {
+    if (docker(socket, remove, 15000, 0,
+            cleanup_progress, &progress, &cleanup_cancelled, &captured) != 0) {
         char *check[] = { "container", "inspect", name, NULL };
-        int inspected = docker(socket, check, 5000, 0, &cleanup_cancelled, &captured);
+        int inspected = docker(socket, check, 5000, 0,
+            cleanup_progress, &progress, &cleanup_cancelled, &captured);
         outcome->cleanup_failed = inspected == 0 || strstr(captured.output, "No such") == NULL;
     }
 }

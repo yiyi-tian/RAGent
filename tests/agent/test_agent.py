@@ -91,7 +91,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         result = await answer("测试", "chat", model)
-        self.assertEqual(result["actions"][0]["status"], "failed")
+        self.assertEqual(result["actions"], [])
+        self.assertIn("/agent或/cmd", result["text"])
 
     async def test_success_survives_failure(self):
         calls = [

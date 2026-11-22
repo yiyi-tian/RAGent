@@ -39,6 +39,20 @@ static void risk(Analysis *analysis, int level, const char *reason)
     json_object_array_add(analysis->risks, json_object_new_string(reason));
 }
 
+/* 说明静态识别出的操作对象；仅丰富展示，不改变策略等级与执行环境。 */
+static void risk_target(Analysis *analysis, int level, const char *operation, const char *target)
+{
+    size_t capacity = strlen(operation) + strlen(target) + 16;
+    char *description = malloc(capacity);
+    if (description == NULL) {
+        risk(analysis, level, operation);
+        return;
+    }
+    snprintf(description, capacity, "%s：%s", operation, target);
+    risk(analysis, level, description);
+    free(description);
+}
+
 static bool type_is(TSNode node, const char *type)
 {
     return strcmp(ts_node_type(node), type) == 0;
@@ -331,6 +345,15 @@ static void inspect_command(TSNode node, Analysis *analysis)
         "sftp",
         NULL,
     };
+    const char *const compilers[] = {
+        "gcc",
+        "g++",
+        "cc",
+        "c++",
+        "clang",
+        "clang++",
+        NULL,
+    };
     if (in_list(program, network)) {
         risk(analysis, 3, "可能访问外部网络、引入第三方代码或改变外部系统");
     } else if (in_list(program, writers)) {
@@ -362,6 +385,22 @@ static void inspect_command(TSNode node, Analysis *analysis)
                 }
             }
         }
+
+    } else if (in_list(program, compilers)) {
+        const char *output = NULL;
+        for (size_t index = 1; index + 1 < count; ++index) {
+            if (strcmp(words[index], "-o") == 0) {
+                output = words[index + 1];
+                break;
+            }
+        }
+        if (output != NULL) {
+            risk_target(analysis, 3, "编译源码，可能生成或覆盖文件", output);
+        } else {
+            risk(analysis, 3, "编译源码，可能生成或覆盖文件并执行额外构建步骤");
+        }
+    } else if (strncmp(program, "./", 2) == 0) {
+        risk_target(analysis, 3, "运行工作区程序，可能修改文件或访问网络", program);
     } else if (!in_list(program, observers)) {
         risk(analysis, 3, "解释器、项目代码或未知程序无法静态证明为只读");
     }
@@ -436,7 +475,14 @@ static void inspect_node(TSNode node, Analysis *analysis, unsigned depth)
         const char *start = analysis->source + ts_node_start_byte(node);
         size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
         if (memchr(start, '>', length) != NULL) {
-            risk(analysis, 2, "包含文件输出重定向，可能覆盖或追加工作区文件");
+            TSNode destination = ts_node_child_by_field_name(node, "destination", 11);
+            char *target = literal(destination, analysis->source);
+            if (target != NULL && !type_is(destination, "number")) {
+                risk_target(analysis, 2, "写入文件，可能覆盖或追加内容", target);
+            } else {
+                risk(analysis, 2, "包含文件输出重定向，可能覆盖或追加工作区文件");
+            }
+            free(target);
         } else {
             risk(analysis, 3, "输入重定向须由容器解释，不能直接交给宿主机Shell");
         }

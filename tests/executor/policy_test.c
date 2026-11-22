@@ -86,6 +86,16 @@ int main(void)
             == 0);
         json_object_put(result);
     }
+    json_object *build = command_policy(
+        "cat > sum.c <<'EOF' && gcc -Wall -o sum sum.c && ./sum\n"
+        "int main(void) { return 0; }\nEOF");
+    assert(json_object_get_int(json_object_object_get(build, "level")) == 3);
+    const char *description = json_object_to_json_string(json_object_object_get(build, "risks"));
+    assert(strstr(description, "写入文件") != NULL);
+    assert(strstr(description, "sum.c") != NULL);
+    assert(strstr(description, "编译源码") != NULL);
+    assert(strstr(description, "运行工作区程序") != NULL);
+    json_object_put(build);
     const char *invalid[] = { "", "ls &&", "echo 'unfinished", "# comment only" };
     for (size_t index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
         json_object *result = command_policy(invalid[index]);

@@ -10,7 +10,7 @@
 - 不提交原始模型回答、向量缓存、快照、预算账本、运行日志或构建产物。
 - 逐轮调参报告及未采用的BM25实验保存在本机被忽略的`artifacts/maintenance-archive/`，
   不属于部署步骤。当前结果统一在[性能说明](../docs/performance-concurrency.md)和
-  [知识库验收](../docs/knowledge-base-checkpoint.md)维护。
+  [知识库验收](../docs/release.md)维护。
 
 ## 命令策略诊断
 
@@ -50,7 +50,7 @@ Python工具在仓库根目录通过`.venv/bin/python -m tools.<模块名> --hel
 部分对照工具依赖本机`artifacts/rag-optimization/`等历史冻结资料，仓库不包含这些文件；
 它们是维护工具，不保证全新克隆后直接运行。新设备默认由部署脚本下载并恢复发布快照；只有维护自建库时才主动运行`ragent-manual import`，
 不需要历史缓存或实验组装工具。质量口径和限制见
-[多粒度验收](../docs/rag-evaluation-v4.md)。
+[发布验收](../docs/release.md#数据与检索)。
 
 `validate_cmd.py`执行真实DeepSeek CMD验收，使用独立持久预算账本（80次模型、40次Embedding，
 失败调用也计入）。四条固定用例覆盖pwd、检索与pwd组合、非交互写入拦截；

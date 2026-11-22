@@ -199,6 +199,7 @@ static int capture_process(const char *path, char *const argv[], const char *inp
             return -1;
         }
     }
+    result->completed = completed && WIFEXITED(status);
     if (WIFEXITED(status)) {
         result->exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {

@@ -1,6 +1,6 @@
 FROM ragent-ubuntu-base:24.04.5
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    bash coreutils grep findutils git curl wget ca-certificates openssh-client \
+    bash file coreutils grep findutils git curl wget ca-certificates openssh-client \
     python3 python3-venv python3-pip nodejs npm build-essential cmake pkg-config \
     libjson-c-dev libcurl4-openssl-dev procps clang-format \
     && rm -rf /var/lib/apt/lists/*

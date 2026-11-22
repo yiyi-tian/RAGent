@@ -23,10 +23,14 @@ class ContainerTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         (self.root / ".env").write_text("SECRET-SENTINEL")
 
-    def run_command(self, command):
+    def run_command(self, command, proxies=None):
         arguments = [FIXTURE, str(self.root), command, SOCKET]
         environment = os.environ.copy()
         environment["TEST_TOKEN"] = "HOST-ONLY-SENTINEL"
+        environment.pop("RAGENT_COMMAND_HTTP_PROXY", None)
+        environment.pop("RAGENT_COMMAND_HTTPS_PROXY", None)
+        if proxies is not None:
+            environment.update(proxies)
         process = subprocess.run(
             arguments, capture_output=True, text=True, timeout=75, env=environment
         )
@@ -35,6 +39,24 @@ class ContainerTests(unittest.TestCase):
         self.assertFalse(result["cleanup_failed"], result)
         return result
 
+    def test_preparation_refreshes_before_command_execution(self):
+        result = self.run_command("ls")
+        self.assertNotEqual(result["status"], 0)
+        self.assertFalse(result["invoked"])
+        self.assertGreater(result["updates"], 0)
+
+    def test_nonzero_exit_retains_completion_and_partial_write(self):
+        result = self.run_command("printf saved > partial; missing-ragent-check partial")
+        self.assertNotEqual(result["status"], 0)
+        self.assertEqual(result["exit_code"], 127)
+        self.assertTrue(result["completed"])
+        self.assertEqual((self.root / "partial").read_text(), "saved")
+
+    def test_file_tool_is_available(self):
+        result = self.run_command("file --version")
+        self.assertEqual(result["status"], 0, result)
+        self.assertIn("file-", result["output"])
+
     def test_host_environment_is_not_injected(self):
         result = self.run_command(
             "python3 -c \"import os; print(os.environ.get('TEST_TOKEN')); "
@@ -42,6 +64,32 @@ class ContainerTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], 0, result)
         self.assertEqual(result["output"], "None\nNone\n")
+
+    def test_only_explicit_command_proxies_are_injected(self):
+        command = (
+            'python3 -c "import os, json; print(json.dumps({k: os.environ.get(k) '
+            "for k in ('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy')}))\""
+        )
+        result = self.run_command(command)
+        self.assertEqual(result["status"], 0, result)
+        self.assertEqual(list(json.loads(result["output"]).values()), [None] * 4)
+        result = self.run_command(
+            command,
+            {
+                "RAGENT_COMMAND_HTTP_PROXY": "http://proxy.test:7890",
+                "RAGENT_COMMAND_HTTPS_PROXY": "http://proxy.test:7891",
+            },
+        )
+        self.assertEqual(result["status"], 0, result)
+        self.assertEqual(
+            json.loads(result["output"]),
+            {
+                "HTTP_PROXY": "http://proxy.test:7890",
+                "http_proxy": "http://proxy.test:7890",
+                "HTTPS_PROXY": "http://proxy.test:7891",
+                "https_proxy": "http://proxy.test:7891",
+            },
+        )
 
     def test_network_is_available_without_grants(self):
         result = self.run_command(
@@ -110,6 +158,8 @@ class ContainerTests(unittest.TestCase):
             self.assertTrue(result["invoked"])
             self.assertNotEqual(result["status"], 0)
             self.assertFalse(result["cleanup_failed"])
+            self.assertFalse(result["completed"])
+            self.assertGreater(result["cancelled_updates"], 0)
             self.assertFalse((self.root / "MUST-NOT").exists())
         finally:
             if process.poll() is None:

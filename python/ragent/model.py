@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import json
 import os
 import time
 from inspect import iscoroutinefunction
@@ -19,6 +20,9 @@ from pydantic import SecretStr
 
 from .agent import TOOLS
 from .errors import ModelError
+from .prompts import current_time_message
+from .native_web import NATIVE_WEB_TOOLS
+from .telemetry import context_window_tokens
 from rag.runtime import remaining_timeout
 
 HTTP_TIMING: ContextVar[dict[str, float] | None] = ContextVar("model_http_timing", default=None)
@@ -28,16 +32,39 @@ class DeepSeekChat(ChatOpenAI):
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         # 此适配器只接收LangChain生成的文本/工具JSON，不使用SDK的文件与日期转换。
         # 直接调用公开post接口，避免逐条消息反复遍历SDK的TypedDict联合类型。
+        native_web = kwargs.pop("ragent_native_web", False)
         payload = self._get_request_payload(messages, stop=stop, **kwargs)
+        if native_web:
+            functions = payload.get("tools", [])
+            tools = list(functions)
+            for name in NATIVE_WEB_TOOLS:
+                tools.append({"type": name})
+            payload["tools"] = tools
+            if functions:
+                payload["reasoning_effort"] = "low"
+        for message, encoded in zip(messages, payload["messages"]):
+            if isinstance(message, AIMessage):
+                for key in ("server_tool_calls", "reasoning_content"):
+                    if key in message.additional_kwargs:
+                        encoded[key] = message.additional_kwargs[key]
         extra = payload.pop("extra_body", {})
         response = await self.root_async_client.post(
             "/chat/completions",
             body={**payload, **extra},
             cast_to=Response,
         )
-        completion = ChatCompletion.model_validate_json(response.content)
+        data = json.loads(response.content)
+        if isinstance(data, dict) and "error" in data:
+            raise ModelError("UPSTREAM_UNAVAILABLE", "模型未能完成联网或生成响应")
+        completion = ChatCompletion.model_validate(data)
         # 文本和工具响应已完成解析，直接转换消息，避免逐次排入默认线程池。
-        return self._create_chat_result(completion)
+        result = self._create_chat_result(completion)
+        for generation, choice in zip(result.generations, completion.choices):
+            raw = choice.message.model_dump(exclude_none=True)
+            for key in ("server_tool_calls", "annotations", "reasoning_content"):
+                if key in raw:
+                    generation.message.additional_kwargs[key] = raw[key]
+        return result
 
 
 class Model(Protocol):
@@ -51,6 +78,8 @@ class DeepSeekModel:
         url = os.environ.get("RAGENT_BASE_URL", "")
         if not key or not model or not url.startswith("https://"):
             raise ValueError("DeepSeek 配置缺失或地址不是 HTTPS")
+        self.model_name = model
+        self.context_window_tokens = context_window_tokens()
         timeout = float(os.environ.get("RAGENT_MODEL_TIMEOUT_SECONDS", "60"))
         tokens = int(os.environ.get("RAGENT_MAX_OUTPUT_TOKENS", "2048"))
         if not math.isfinite(timeout) or timeout <= 0 or tokens <= 0:
@@ -108,11 +137,13 @@ class DeepSeekModel:
     async def ainvoke(self, messages: list[BaseMessage], allowed: list[str]) -> AIMessage:
         client = self.client
         runnable = client
-        if allowed:
-            names = tuple(allowed)
+        native_web = any(name in NATIVE_WEB_TOOLS for name in allowed)
+        functions = [name for name in allowed if name not in NATIVE_WEB_TOOLS]
+        if functions:
+            names = tuple(functions)
             # 工具定义在进程内固定，复用绑定；每次调用仍使用本请求的完整消息。
             if names not in self.tool_runnables:
-                tools = [TOOLS[name] for name in allowed]
+                tools = [TOOLS[name] for name in functions]
                 self.tool_runnables[names] = client.bind_tools(tools)
             runnable = self.tool_runnables[names]
         context = [
@@ -148,7 +179,16 @@ class DeepSeekModel:
                 timing_token = HTTP_TIMING.set(timing)
                 try:
                     async with asyncio.timeout(call_timeout):
-                        response = await runnable.ainvoke(context)
+                        # 在实际调用时刷新时间，放在末尾保留稳定提示前缀，不写入会话历史。
+                        options = {}
+                        if native_web:
+                            options["ragent_native_web"] = True
+                            options["extra_body"] = {
+                                "thinking": {"type": "enabled" if functions else "disabled"}
+                            }
+                        response = await runnable.ainvoke(
+                            [*context, current_time_message()], **options
+                        )
                 finally:
                     HTTP_TIMING.reset(timing_token)
                     self.active -= 1
@@ -175,6 +215,10 @@ class DeepSeekModel:
         except RateLimitError as error:
             raise ModelError("SERVER_BUSY", "模型服务限流") from error
         except (APIConnectionError, APIStatusError) as error:
+            if isinstance(error, APIStatusError) and error.status_code == 400 and native_web:
+                raise ModelError(
+                    "UPSTREAM_UNAVAILABLE", "服务商拒绝原生联网请求，请检查模型及工具组合是否受支持"
+                ) from error
             if isinstance(error, APIStatusError) and error.status_code == 402:
                 raise ModelError(
                     "UPSTREAM_UNAVAILABLE", "模型账户余额不足，请检查服务商账户"

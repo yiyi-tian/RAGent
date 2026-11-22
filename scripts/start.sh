@@ -2,6 +2,7 @@
 # 本机部署：保留数据库，由当前终端监督 Python Agent 和 C 服务。
 set -euo pipefail
 umask 077
+startup_started=$SECONDS
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_dir"
@@ -63,7 +64,7 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
 if [[ $deploy == true ]]; then
     missing_packages=()
     for package in build-essential cmake pkg-config libjson-c-dev libcurl4-openssl-dev \
-        python3-venv curl coreutils passwd grep procps systemd; do
+        libreadline-dev python3-venv curl coreutils passwd grep procps systemd; do
         package_status=$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)
         if [[ $package_status != 'install ok installed' ]]; then
             missing_packages+=("$package")
@@ -245,9 +246,25 @@ fi
 server_pid=$!
 wait_for_service "$server_pid" "$server_port" "$run_dir/server.log"
 
-echo '服务已就绪（启动检查仅验证本地依赖），请保持当前终端运行；Ctrl+C 停止本脚本启动的两个服务。'
-printf '另一个终端进入 %q 后运行：\n' "$project_dir"
-printf './build/agent --host 127.0.0.1 --port %s --timeout-ms 130000\n' "$server_port"
+startup_elapsed=$((SECONDS - startup_started))
+startup_hours=$((startup_elapsed / 3600))
+startup_minutes=$((startup_elapsed / 60 % 60))
+startup_seconds=$((startup_elapsed % 60))
+if (( startup_hours > 0 )); then
+    startup_duration="${startup_hours}h${startup_minutes}m${startup_seconds}s"
+elif (( startup_minutes > 0 )); then
+    startup_duration="${startup_minutes}m${startup_seconds}s"
+else
+    startup_duration="${startup_seconds}s"
+fi
+printf '启动耗时：%s\n' "$startup_duration" | tee "$run_dir/startup-time.txt"
+echo '服务已就绪，请保持当前终端运行（Ctrl+C 终止服务）'
+echo '另启终端进入任意目录后运行：'
+if [[ "$server_port" == 9000 ]]; then
+    echo '~/.local/bin/ragent'
+else
+    printf '~/.local/bin/ragent --host 127.0.0.1 --port %s\n' "$server_port"
+fi
 printf '服务日志：%s\n' "$run_dir"
 # 任意服务退出时清理另一个服务；Qdrant 及其数据卷保持原状。
 status=0

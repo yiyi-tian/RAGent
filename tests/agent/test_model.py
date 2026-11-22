@@ -33,7 +33,12 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         await model.close()
 
         async def respond(messages):
-            return AIMessage(content=messages[-1].content)
+            query = next(
+                message.content
+                for message in reversed(messages)
+                if isinstance(message, HumanMessage)
+            )
+            return AIMessage(content=query)
 
         runnable = SimpleNamespace(ainvoke=AsyncMock(side_effect=respond))
         binding = Mock(return_value=runnable)
@@ -42,6 +47,8 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             model.ainvoke([HumanMessage(content="第一个请求")], ["diagnose"]),
             model.ainvoke([HumanMessage(content="第二个请求")], ["diagnose"]),
         )
+        for call in runnable.ainvoke.call_args_list:
+            self.assertIn("服务端当前时间", call.args[0][-1].content)
         binding.assert_called_once()
         self.assertEqual(runnable.ainvoke.await_count, 2)
         self.assertEqual(first.content, "第一个请求")
@@ -250,7 +257,8 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                 messages + [response, ToolMessage(content="模拟结果", tool_call_id="call-1")],
                 ["diagnose"],
             )
-            self.assertEqual(requests[-1]["messages"][-1]["tool_call_id"], "call-1")
+            results = [message for message in requests[-1]["messages"] if message["role"] == "tool"]
+            self.assertEqual(results[-1]["tool_call_id"], "call-1")
             for code, expected in (
                 (-1, "UPSTREAM_TIMEOUT"),
                 (-2, "UPSTREAM_UNAVAILABLE"),

@@ -15,16 +15,30 @@ find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
+pkg_check_modules(READLINE REQUIRED IMPORTED_TARGET readline)
 
 add_library(agent-common src/protocol/protocol.c src/net/socket.c)
 target_include_directories(agent-common PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(agent-common PUBLIC PkgConfig::JSONC)
 target_compile_options(agent-common PRIVATE -Wall -Wextra -Wpedantic)
 
-add_executable(agent-server src/server/main.c src/server/worker_pool.c src/server/agent_http.c
+set(RAGENT_SERVER_SOURCES
+    src/server/main.c
+    src/server/config.c
+    src/server/runtime.c
+    src/server/worker_pool.c
+    src/server/agent_http.c
     src/server/task_bridge.c)
+add_executable(agent-server ${RAGENT_SERVER_SOURCES})
 target_link_libraries(agent-server PRIVATE Threads::Threads PkgConfig::CURL)
-add_executable(agent src/client/main.c)
+add_executable(agent
+    src/client/main.c
+    src/client/options.c
+    src/client/transport.c
+    src/client/session.c
+    src/client/status.c
+    src/client/ui.c)
+target_link_libraries(agent PRIVATE PkgConfig::READLINE)
 foreach(target agent-server agent)
     target_link_libraries(${target} PRIVATE agent-common)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -106,8 +120,7 @@ if(BUILD_TESTING)
     add_test(NAME native-probe-unit COMMAND ${Python3_EXECUTABLE}
         ${PROJECT_SOURCE_DIR}/tests/benchmark/native_probe_test.py $<TARGET_FILE:socket-probe>)
     set_tests_properties(native-probe-unit PROPERTIES TIMEOUT 45)
-    add_executable(agent-server-test src/server/main.c src/server/worker_pool.c src/server/agent_http.c
-    src/server/task_bridge.c)
+    add_executable(agent-server-test ${RAGENT_SERVER_SOURCES})
     target_compile_definitions(agent-server-test PRIVATE RAGENT_TESTING)
     target_link_libraries(agent-server-test PRIVATE agent-common Threads::Threads PkgConfig::CURL)
     target_compile_options(agent-server-test PRIVATE -Wall -Wextra -Wpedantic)
@@ -138,6 +151,11 @@ if(BUILD_TESTING)
     target_link_libraries(terminal-test PRIVATE agent-terminal)
     target_compile_options(terminal-test PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME terminal-unit COMMAND terminal-test)
+
+    add_executable(status-test tests/client/status_test.c src/client/status.c)
+    target_link_libraries(status-test PRIVATE agent-common agent-terminal)
+    target_compile_options(status-test PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME client-status-unit COMMAND status-test)
 
 endif()
 
