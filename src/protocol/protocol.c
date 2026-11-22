@@ -1,10 +1,8 @@
 #include "protocol/protocol.h"
-#include "protocol/tool_validate.h"
+
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
-#include "protocol/cmd_exec.h"
-#include "server/agent_http.h"
 
 static uint64_t read_integer(const unsigned char *bytes, size_t offset, unsigned width)
 {
@@ -205,6 +203,124 @@ int frame_make_error(uint64_t request_id, const char *code, const char *message,
     return result;
 }
 
+static bool valid_history_text(json_object *value, size_t limit)
+{
+    return json_object_is_type(value, json_type_string)
+        && (size_t)json_object_get_string_len(value) <= limit
+        && strlen(json_object_get_string(value)) == (size_t)json_object_get_string_len(value);
+}
+
+static bool valid_execution_history(json_object *records)
+{
+    if (!json_object_is_type(records, json_type_array) || json_object_array_length(records) > 4) {
+        return false;
+    }
+    for (size_t index = 0; index < json_object_array_length(records); ++index) {
+        json_object *record = json_object_array_get_idx(records, index);
+        if (!json_object_is_type(record, json_type_object)) {
+            return false;
+        }
+        json_object *command = json_object_object_get(record, "command");
+        json_object *status = json_object_object_get(record, "status");
+        json_object *effect = json_object_object_get(record, "effect");
+        json_object *stage = json_object_object_get(record, "execution");
+        json_object *code = json_object_object_get(record, "exit_code");
+        if (!valid_history_text(command, 256) || !valid_history_text(status, 16)
+            || !valid_history_text(effect, 16) || !valid_history_text(stage, 16)) {
+            return false;
+        }
+        const char *state = json_object_get_string(status);
+        const char *impact = json_object_get_string(effect);
+        const char *execution = json_object_get_string(stage);
+        if ((strcmp(state, "success") != 0 && strcmp(state, "failed") != 0
+                && strcmp(state, "cancelled") != 0)
+            || (strcmp(impact, "none") != 0 && strcmp(impact, "committed") != 0
+                && strcmp(impact, "unknown") != 0)
+            || (strcmp(execution, "completed") != 0 && strcmp(execution, "interrupted") != 0
+                && strcmp(execution, "not_started") != 0)
+            || (code != NULL && (!json_object_is_type(code, json_type_int)
+                || json_object_get_int64(code) < -1 || json_object_get_int64(code) > 255))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_history(json_object *history)
+{
+    if (history == NULL) {
+        return true;
+    }
+    if (!json_object_is_type(history, json_type_array)) {
+        return false;
+    }
+    size_t count = json_object_array_length(history);
+    if (count > 16 || count % 2 != 0) {
+        return false;
+    }
+    for (size_t index = 0; index < count; ++index) {
+        json_object *entry = json_object_array_get_idx(history, index);
+        if (!json_object_is_type(entry, json_type_object)) {
+            return false;
+        }
+        json_object *role = json_object_object_get(entry, "role");
+        json_object *content = json_object_object_get(entry, "content");
+        if (!json_object_is_type(role, json_type_string) ||
+            strlen(json_object_get_string(role)) != (size_t)json_object_get_string_len(role) ||
+            strcmp(json_object_get_string(role), index % 2 == 0 ? "user" : "assistant") != 0 ||
+            !valid_history_text(content, 2048)) {
+            return false;
+        }
+        json_object *execution = NULL;
+        if (json_object_object_get_ex(entry, "execution", &execution)
+            && (index % 2 != 1 || !valid_execution_history(execution))) {
+            return false;
+        }
+        json_object *web = NULL;
+        if (json_object_object_get_ex(entry, "web_context", &web)) {
+            if (index % 2 != 1 || !json_object_is_type(web, json_type_object)
+                || strlen(json_object_to_json_string_ext(web, JSON_C_TO_STRING_PLAIN)) > 32768
+                || !valid_history_text(json_object_object_get(web, "content"), 32768)) {
+                return false;
+            }
+            json_object *calls = json_object_object_get(web, "server_tool_calls");
+            if (!json_object_is_type(calls, json_type_array)
+                || json_object_array_length(calls) == 0) {
+                return false;
+            }
+            for (size_t item = 0; item < json_object_array_length(calls); ++item) {
+                if (!json_object_is_type(
+                        json_object_array_get_idx(calls, item), json_type_object)) {
+                    return false;
+                }
+            }
+            json_object *reasoning = NULL;
+            if (json_object_object_get_ex(web, "reasoning_content", &reasoning)
+                && !valid_history_text(reasoning, 32768)) {
+                return false;
+            }
+            json_object *annotations = NULL;
+            if (json_object_object_get_ex(web, "annotations", &annotations)
+                && !json_object_is_type(annotations, json_type_array)) {
+                return false;
+            }
+        }
+        json_object *followups = NULL;
+        if (json_object_object_get_ex(entry, "followups", &followups)) {
+            if (index % 2 != 0 || !json_object_is_type(followups, json_type_array)
+                || json_object_array_length(followups) > 4) {
+                return false;
+            }
+            for (size_t item = 0; item < json_object_array_length(followups); ++item) {
+                if (!valid_history_text(json_object_array_get_idx(followups, item), 512)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int handle_fixed_request(const Frame *request, Frame *response)
 {
     if (request->type != MESSAGE_CHAT_REQUEST && request->type != MESSAGE_RAG_REQUEST &&
@@ -238,51 +354,12 @@ int handle_fixed_request(const Frame *request, Frame *response)
         return frame_make_error(
             request->request_id, "INVALID_REQUEST", "query必须是非空白字符串", response);
     }
-     
-        // ---- 开始插入的工具调用模拟逻辑 ----
-    if (request->type == MESSAGE_CMD_REQUEST) {
-    
-        json_object *mock_result = json_object_new_object();
-        json_object *args = json_object_new_object();
-        json_object_object_add(args, "cmd", json_object_new_string(query_text));
-        
-        json_object *args_array = json_object_new_array();
-        json_object_array_add(args_array, json_object_new_string("-l"));
-        json_object_object_add(args, "args", args_array);
 
-        ToolCall tc;
-        int status = validate_tool_call(TOOL_EXECUTE_COMMAND, args, &tc);
-        
-                if (status == 0) {
-            // 1. 执行真实命令
-            char *exec_args[] = { (char*)tc.cmd, "-l", NULL };  
-            char exec_output[2048] = {0}; 
-            execute_command_safely(tc.cmd, exec_args, exec_output, sizeof(exec_output));
+    if (!valid_history(json_object_object_get(body, "history"))) {
+        json_object_put(body);
+        return frame_make_error(request->request_id, "INVALID_REQUEST", "会话历史格式或长度非法", response);
+    }
 
-            // 2. 直接把真实执行结果返回，彻底摆脱大模型的"None"陷阱
-            json_object_object_add(mock_result, "tool_name", json_object_new_string(TOOL_EXECUTE_COMMAND));
-            json_object_object_add(mock_result, "status", json_object_new_string("success"));
-            json_object_object_add(mock_result, "text", json_object_new_string(exec_output)); 
-            json_object_object_add(mock_result, "sources", json_object_new_array());
-
-            const char *encoded = json_object_to_json_string_ext(mock_result, JSON_C_TO_STRING_PLAIN);
-            int final_status = frame_set_body(response, MESSAGE_RESPONSE, request->request_id, encoded, strlen(encoded));
-
-            json_object_put(mock_result);
-            json_object_put(args);
-            json_object_put(body);
-            return final_status;
-        } else {
-            // 校验失败：直接返回错误并拦截
-            json_object_put(mock_result);
-            json_object_put(args);
-            json_object_put(body);
-            return frame_make_error(request->request_id, "SECURITY_ERROR", tc.error_msg, response);
-        }
-    } 
-    // ---- 结束插入的工具调用模拟逻辑 ----
-
-    // 下面是给其他模式（CHAT、RAG）用的老代码
     json_object *result = json_object_new_object();
     json_object *text = json_object_new_string_len("server received: ", 17);
     if (result == NULL || text == NULL) {

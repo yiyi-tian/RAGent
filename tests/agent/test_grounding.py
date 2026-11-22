@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import AsyncMock
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from ragent.agent import RETRIEVAL_INSTRUCTION, answer
 
@@ -40,9 +40,9 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
         await answer(query, "agent", model, retriever=retrieve)
         retrieve.assert_awaited_once_with(query + "\n检索重点：grep")
         context = model.contexts[-1]
-        self.assertEqual(context[0].content, query)
+        self.assertTrue(any(isinstance(m, HumanMessage) and m.content == query for m in context))
         instructions = [m.content for m in context if isinstance(m, SystemMessage)]
-        self.assertEqual(instructions, [RETRIEVAL_INSTRUCTION])
+        self.assertIn(RETRIEVAL_INSTRUCTION, instructions)
         self.assertIsInstance(context[-1], ToolMessage)
         self.assertEqual(context[-1].tool_call_id, "search-1")
         self.assertEqual(context[-2].tool_calls[0]["args"], {"query": "grep"})
@@ -94,7 +94,9 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(isinstance(m, SystemMessage) for m in contexts[-1]))
         retrieve.assert_awaited_once_with("原问题")
         await answer("原问题", "chat", Model(), retriever=retrieve)
-        self.assertFalse(any(isinstance(m, SystemMessage) for m in contexts[-1]))
+        instructions = [m.content for m in contexts[-1] if isinstance(m, SystemMessage)]
+        self.assertNotIn(RETRIEVAL_INSTRUCTION, instructions)
+        self.assertTrue(any("当前为CHAT" in str(text) for text in instructions))
         self.assertEqual(retrieve.await_count, 1)
 
 

@@ -10,7 +10,9 @@
 static char endpoint[1024];
 static unsigned timeout = 12000;
 static bool tasks_enabled;
-static char session_server_id[33];
+static json_object *model_info;
+
+static void load_model_info(void);
 typedef struct {
     unsigned char *data;
     size_t length;
@@ -21,12 +23,15 @@ int agent_http_configure(const char *url, unsigned timeout_ms)
     if (strlen(url) >= sizeof(endpoint)) {
         return -1;
     }
-    session_server_id[0] = '\0';
     strcpy(endpoint, url);
     size_t length = strlen(url);
     tasks_enabled = length >= 6 && strcmp(url + length - 6, "/tasks") == 0;
     timeout = timeout_ms;
-    return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK ? 0 : -1;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        return -1;
+    }
+    load_model_info();
+    return 0;
 }
 
 bool agent_http_tasks_enabled(void)
@@ -52,6 +57,70 @@ static size_t receive_body(char *data, size_t size, size_t count, void *context)
     return length;
 }
 
+/* 仅在线程启动前读取本地配置；网络线程只使用缓存，不访问HTTP。 */
+static void load_model_info(void)
+{
+    json_object_put(model_info);
+    model_info = NULL;
+    if (!endpoint[0]) {
+        return;
+    }
+    char target[sizeof(endpoint) + 8];
+    strcpy(target, endpoint);
+    char *path = strrchr(target, '/');
+    if (path == NULL || (strcmp(path, "/tasks") != 0 && strcmp(path, "/agent") != 0)) {
+        return;
+    }
+    strcpy(path, "/health");
+    CURL *curl = curl_easy_init();
+    if (curl == NULL) {
+        return;
+    }
+    Buffer buffer = {0};
+    curl_easy_setopt(curl, CURLOPT_URL, target);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 2000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+    CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+    json_object *body = result == CURLE_OK && status == 200
+        ? json_parse_object(buffer.data, buffer.length) : NULL;
+    json_object *info = body == NULL ? NULL : json_object_object_get(body, "model_info");
+    if (json_object_is_type(info, json_type_object)) {
+        model_info = json_object_get(info);
+    } else {
+        fputs("[WARN] 无法读取Agent模型配置，初始状态信息不可用\n", stderr);
+    }
+    json_object_put(body);
+    free(buffer.data);
+}
+
+int agent_http_add_model_info(Frame *response)
+{
+    if (model_info == NULL) {
+        return 0;
+    }
+    json_object *body = json_parse_object(response->body, response->body_length);
+    if (body == NULL) {
+        return -1;
+    }
+    json_object_object_add(body, "model_info", json_object_get(model_info));
+    const char *text = json_object_to_json_string(body);
+    unsigned char *copy = (unsigned char *)strdup(text);
+    if (copy == NULL) {
+        json_object_put(body);
+        return -1;
+    }
+    free(response->body);
+    response->body = copy;
+    response->body_length = strlen(text);
+    json_object_put(body);
+    return 0;
+}
+
 static int transfer_progress(void *context, curl_off_t download_total, curl_off_t downloaded,
                               curl_off_t upload_total, curl_off_t uploaded)
 {
@@ -64,11 +133,11 @@ static int transfer_progress(void *context, curl_off_t download_total, curl_off_
 
 int agent_http_request(const Frame *request, unsigned remaining_ms, Frame *response)
 {
-    return agent_http_request_controlled(request, remaining_ms, NULL, 0, response);
+    return agent_http_request_controlled(request, remaining_ms, NULL, response);
 }
 
 int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
-                                  const WorkerLifetime *lifetime, uint64_t connection_id,
+                                  const WorkerLifetime *lifetime,
                                   Frame *response)
 {
     if (remaining_ms == 0) {
@@ -100,16 +169,6 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
     snprintf(id, sizeof(id), "%llu", (unsigned long long)request->request_id);
     json_object_object_add(body, "request_id", json_object_new_string(id));
     json_object_object_add(body, "mode", json_object_new_string(modes[request->type]));
-    // 外部TCP扩展字段不能选择或伪造工作区身份。
-    json_object_object_del(body, "session");
-    if (session_server_id[0] != '\0' && connection_id >= 3) {
-        char connection[32];
-        snprintf(connection, sizeof(connection), "%llu", (unsigned long long)connection_id);
-        json_object *session = json_object_new_object();
-        json_object_object_add(session, "server_id", json_object_new_string(session_server_id));
-        json_object_object_add(session, "connection_id", json_object_new_string(connection));
-        json_object_object_add(body, "session", session);
-    }
     unsigned budget_ms = remaining_ms < timeout ? remaining_ms : timeout;
     if (tasks_enabled && (request->type == MESSAGE_CMD_REQUEST ||
                           request->type == MESSAGE_AGENT_REQUEST)) {
@@ -219,50 +278,4 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
                                                                : "UPSTREAM_UNAVAILABLE",
                             "Agent 服务不可用或响应非法",
                             response);
-}
-
-int agent_http_enable_sessions(const char *server_id)
-{
-    size_t size = strlen(endpoint);
-    if (strlen(server_id) != 32 || size < 6 || strcmp(endpoint + size - 6, "/agent") != 0 ||
-        (strncmp(endpoint, "http://127.0.0.1:", 17) != 0 &&
-         strncmp(endpoint, "http://localhost:", 17) != 0)) {
-        return -1;
-    }
-    strcpy(session_server_id, server_id);
-    return 0;
-}
-
-bool agent_http_sync_sessions(const char *snapshot)
-{
-    char url[1100];
-    size_t prefix = strlen(endpoint) - 6;
-    snprintf(url, sizeof(url), "%.*s/internal/sessions/sync", (int)prefix, endpoint);
-    CURL *curl = curl_easy_init();
-    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-    Buffer buffer = {0};
-    CURLcode status = CURLE_FAILED_INIT;
-    long http_status = 0;
-    if (curl != NULL && headers != NULL) {
-        curl_easy_setopt(curl, CURLOPT_URL, url);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, snapshot);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_body);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
-        status = curl_easy_perform(curl);
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-    }
-    json_object *body = status == CURLE_OK ? json_parse_object(buffer.data, buffer.length) : NULL;
-    bool ok = http_status == 200 && body != NULL &&
-              json_object_get_boolean(json_object_object_get(body, "ok"));
-    if (body != NULL) {
-        json_object_put(body);
-    }
-    free(buffer.data);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    return ok;
 }

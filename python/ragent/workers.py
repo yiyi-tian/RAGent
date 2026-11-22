@@ -33,13 +33,11 @@ async def serve(listener, stop, start, ready, listening, options, configure, ind
     from .__main__ import create_app
     from .model import DeepSeekModel
     from .retrieval import create_retriever
-    from .tools.workspace import create_executor
 
     retriever = None
     model = None
     runner = None
     cleanup = None
-    executor = None
     address = listener.getsockname()
     listener.close()
     listener = socket.socket()
@@ -51,17 +49,10 @@ async def serve(listener, stop, start, ready, listening, options, configure, ind
             retriever = create_retriever()
         if options["model"] == "deepseek":
             model = DeepSeekModel()
-        executor = await create_executor(
-            options.get("commands", "mock"),
-            options.get("executor_path", "build/ragent-executor"),
-            split_limit(4, options["workers"], index),
-        )
         app = create_app(
             retriever,
             model,
             options["timeout"],
-            executor,
-            sandbox_maintenance=index == 0,
             client_commands=options.get("commands") == "client",
         )
         if configure is not None:
@@ -83,7 +74,7 @@ async def serve(listener, stop, start, ready, listening, options, configure, ind
             resources.callback(listener.close)
             if cleanup is not None:
                 resources.callback(cleanup)
-            for resource in (retriever, model, executor):
+            for resource in (retriever, model):
                 if resource is not None:
                     resources.push_async_callback(resource.close)
             if runner is not None:

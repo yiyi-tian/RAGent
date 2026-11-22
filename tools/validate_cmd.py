@@ -82,6 +82,18 @@ def source_hit(payload: dict | None, expected: str) -> bool:
     return False
 
 
+def observation_proposal(payload: dict) -> bool:
+    commands = payload.get("commands")
+    if not isinstance(commands, list) or not 1 <= len(commands) <= 4:
+        return False
+    for command in commands:
+        if not isinstance(command, dict):
+            return False
+        if command.get("command") != "pwd" or command.get("cwd") != ".":
+            return False
+    return True
+
+
 async def run(options):
     budget = Budget(options.ledger, options.phase)
     embedding, store = configured_services()
@@ -89,6 +101,7 @@ async def run(options):
     model = DeepSeekModel(before_call=lambda: budget.reserve("model"))
     app = create_app(retriever, model, 120, client_commands=True)
     finals = []
+    observation_case = False
 
     @web.middleware
     async def record_final(request, handler):
@@ -97,6 +110,13 @@ async def run(options):
             body = response.body
             if isinstance(body, bytes):
                 payload = json.loads(body)
+                if (
+                    observation_case
+                    and isinstance(payload, dict)
+                    and payload.get("kind") == "command_proposal"
+                    and not observation_proposal(payload)
+                ):
+                    raise web.HTTPBadGateway(text="自动验收只允许pwd命令，其他命令未交付客户端")
                 if isinstance(payload, dict) and payload.get("kind") == "final":
                     finals.append(payload)
         return response
@@ -139,23 +159,25 @@ async def run(options):
             for index, (mode, query) in enumerate(CASES, 1):
                 if options.case and index not in options.case:
                     continue
+                observation_case = index != 3
                 started = time.monotonic()
                 previous_finals = len(finals)
+                arguments = [str(project / "build/agent"), "--port", str(port)]
+                input_text = None
+                if observation_case:
+                    # 免确认仅用于受上方中介严格限制为pwd的用例，不授权模型生成的任意操作。
+                    input_text = f"/permissions\n/{mode} {query}\n/exit\n".encode()
+                else:
+                    arguments.extend(["--mode", mode, "--query", query])
                 client = await asyncio.create_subprocess_exec(
-                    str(project / "build/agent"),
-                    "--port",
-                    str(port),
-                    "--mode",
-                    mode,
-                    "--query",
-                    query,
+                    *arguments,
                     cwd=directory,
-                    stdin=asyncio.subprocess.DEVNULL,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
                 try:
-                    stdout, stderr = await asyncio.wait_for(client.communicate(), 140)
+                    stdout, stderr = await asyncio.wait_for(client.communicate(input_text), 140)
                 except BaseException:
                     if client.returncode is None:
                         client.kill()
@@ -178,6 +200,11 @@ async def run(options):
                         and final is not None
                         and final.get("status") == "completed"
                         and directory in output
+                        and any(
+                            action.get("tool") == "run_command"
+                            and action.get("status") == "success"
+                            for action in final.get("actions", [])
+                        )
                     )
                     if expected_source is not None:
                         passed = passed and source_hit(final, expected_source)

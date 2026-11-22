@@ -1,0 +1,146 @@
+{
+  "version": "english-release-holdout-v1",
+  "description": "融合参数确定后新增的独立来源验证题；不参与参数选择，不等于回答正确性验收。",
+  "cases": [
+    {
+      "id": "cp",
+      "query": "cp 如何递归复制目录并保留文件属性？",
+      "expected_sources": [
+        "cp(1)"
+      ]
+    },
+    {
+      "id": "du",
+      "query": "How does du report disk usage in human readable units?",
+      "expected_sources": [
+        "du(1)"
+      ]
+    },
+    {
+      "id": "df",
+      "query": "df 如何查看文件系统剩余空间？",
+      "expected_sources": [
+        "df(1)"
+      ]
+    },
+    {
+      "id": "kill",
+      "query": "What does kill -0 check without sending a signal?",
+      "expected_sources": [
+        "kill(1)"
+      ]
+    },
+    {
+      "id": "awk",
+      "query": "awk 如何使用冒号作为输入字段分隔符？",
+      "expected_sources": [
+        "awk(1)"
+      ]
+    },
+    {
+      "id": "sort",
+      "query": "How can sort compare lines numerically?",
+      "expected_sources": [
+        "sort(1)"
+      ]
+    },
+    {
+      "id": "open",
+      "query": "open 的 O_CREAT 和 O_EXCL 同时使用有什么效果？",
+      "expected_sources": [
+        "open(2)"
+      ]
+    },
+    {
+      "id": "read",
+      "query": "When does read return fewer bytes than requested?",
+      "expected_sources": [
+        "read(2)"
+      ]
+    },
+    {
+      "id": "fork",
+      "query": "fork 创建的子进程继承哪些打开文件描述符？",
+      "expected_sources": [
+        "fork(2)"
+      ]
+    },
+    {
+      "id": "poll",
+      "query": "What does a poll timeout of zero mean?",
+      "expected_sources": [
+        "poll(2)"
+      ]
+    },
+    {
+      "id": "strtol",
+      "query": "strtol 的 endptr 参数如何帮助检测转换结束位置？",
+      "expected_sources": [
+        "strtol(3)"
+      ]
+    },
+    {
+      "id": "fopen",
+      "query": "What happens when fopen opens a file in append mode?",
+      "expected_sources": [
+        "fopen(3)"
+      ]
+    },
+    {
+      "id": "zero",
+      "query": "读取 /dev/zero 会得到什么数据？",
+      "expected_sources": [
+        "null(4)"
+      ]
+    },
+    {
+      "id": "hosts",
+      "query": "What is the format of entries in the hosts file?",
+      "expected_sources": [
+        "hosts(5)"
+      ]
+    },
+    {
+      "id": "crontab",
+      "query": "crontab 的五个时间字段分别表示什么？",
+      "expected_sources": [
+        "crontab(5)"
+      ]
+    },
+    {
+      "id": "hier",
+      "query": "What is /var/log used for in the Linux filesystem hierarchy?",
+      "expected_sources": [
+        "hier(7)"
+      ]
+    },
+    {
+      "id": "pipe",
+      "query": "当管道的所有读端关闭后，向管道写入会发生什么？",
+      "expected_sources": [
+        "pipe(7)"
+      ]
+    },
+    {
+      "id": "capabilities",
+      "query": "What is CAP_NET_BIND_SERVICE used for?",
+      "expected_sources": [
+        "capabilities(7)"
+      ]
+    },
+    {
+      "id": "mount",
+      "query": "mount 如何进行只读挂载？",
+      "expected_sources": [
+        "mount(8)"
+      ]
+    },
+    {
+      "id": "ip-link",
+      "query": "How can ip link bring a network interface up?",
+      "expected_sources": [
+        "ip-link(8)"
+      ]
+    }
+  ]
+}

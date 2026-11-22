@@ -2,25 +2,25 @@
 # 本机部署：保留数据库，由当前终端监督 Python Agent 和 C 服务。
 set -euo pipefail
 umask 077
+startup_started=$SECONDS
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_dir"
 
 deploy=false
-skip_import=false
 for argument in "$@"; do
     case "$argument" in
         --help|-h)
             echo '日常启动：bash scripts/start.sh'
-            echo '首次部署或更新构建：bash scripts/start.sh --deploy [--skip-import]'
-            echo '日常启动不安装、不构建、不调用云端检索；--skip-import 也可单独用于日常启动。'
+            echo '首次部署或更新构建：bash scripts/start.sh --deploy'
+            echo '首次部署下载并恢复预构建知识库；日常启动不安装、不构建、不调用云端检索。'
             exit 0
             ;;
         --deploy)
             deploy=true
             ;;
-        --skip-import)
-            skip_import=true
+        --skip-import|--yes)
+            echo '该兼容参数已不再需要；部署默认使用快照，不执行付费入库。' >&2
             ;;
         *)
             echo '未知参数，使用 --help 查看帮助。' >&2
@@ -64,14 +64,14 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
 if [[ $deploy == true ]]; then
     missing_packages=()
     for package in build-essential cmake pkg-config libjson-c-dev libcurl4-openssl-dev \
-        python3-venv curl man-db groff manpages manpages-zh coreutils passwd grep procps systemd; do
+        libreadline-dev python3-venv curl coreutils passwd grep procps systemd; do
         package_status=$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)
         if [[ $package_status != 'install ok installed' ]]; then
             missing_packages+=("$package")
         fi
     done
     if (( ${#missing_packages[@]} )); then
-        echo '安装构建与手册依赖（需要 sudo 权限）。'
+        echo '安装构建依赖（需要 sudo 权限）。'
         sudo apt-get update
         sudo apt-get install -y "${missing_packages[@]}"
     fi
@@ -91,7 +91,7 @@ if ! docker info >/dev/null 2>&1; then
     "${docker_command[@]}" info >/dev/null
 fi
 
-# 在执行付费入库前检查业务端口，避免连到他人运行的服务。
+# 在部署知识库前检查业务端口，避免连到他人运行的服务。
 connection_settings=$(python3 - <<'PY'
 import json
 from urllib.parse import urlsplit
@@ -149,37 +149,30 @@ if [[ $deploy == true ]]; then
         -DPython3_EXECUTABLE="$project_dir/.venv/bin/python"
     cmake --build build -j 2
 
-    if [[ $skip_import == false ]]; then
-        echo '导入默认八本手册，将调用百炼 Embedding 并产生 API 用量。'
-        .venv/bin/ragent-manual import
-    fi
-    # 包含 --skip-import 的启动也核验实际模型、集合与检索链路。
-    .venv/bin/ragent-manual search '如何列出目录中的文件？' --limit 1 | \
-        .venv/bin/python -c '
-import json
-import sys
-if not json.load(sys.stdin):
-    raise SystemExit("知识库为空，请先入库")
-'
-else
-    # 仅访问本机集合，校验身份与非空状态，不发起付费 Embedding 请求。
-    .venv/bin/python - <<'PYTHON'
+    echo '检查预构建知识库；缺失时下载并恢复快照，不进行全量向量化。'
+    .venv/bin/python -m rag.snapshot restore
+fi
+
+# 部署和日常启动均只校验本地集合，不发起付费Embedding请求。
+.venv/bin/python - <<'PYTHON'
 from rag.services import ServiceError, configured_services
 
 try:
     embedding, store = configured_services()
     info = store._call("GET")
+    metadata = info["result"]["config"].get("metadata", {})
+    if metadata.get("ragent_manual_scope") and metadata.get("ragent_manual_complete") is not True:
+        raise ValueError("英文手册入库尚未完成，请检查快照恢复状态；不会自动覆盖，请使用新集合重新恢复")
     dimension = info["result"]["config"]["params"]["vectors"]["size"]
     if embedding.model == "text-embedding-v4" and dimension != 1024:
         raise ValueError("Embedding 向量维度不匹配")
     store.ensure_collection(dimension)
     count = store._call("POST", "/points/count", {"exact": True})
     if count["result"]["count"] <= 0:
-        raise ValueError("知识库为空，请使用 --deploy 入库")
+        raise ValueError("知识库为空，请使用 --deploy 恢复快照")
 except (ServiceError, ValueError, KeyError, TypeError) as error:
     raise SystemExit(f"本地知识库检查失败：{error}")
 PYTHON
-fi
 
 mkdir -p artifacts
 run_dir=$(mktemp -d "$project_dir/artifacts/deploy-XXXXXX")
@@ -253,9 +246,25 @@ fi
 server_pid=$!
 wait_for_service "$server_pid" "$server_port" "$run_dir/server.log"
 
-echo '服务已就绪（启动检查仅验证本地依赖），请保持当前终端运行；Ctrl+C 停止本脚本启动的两个服务。'
-printf '另一个终端进入 %q 后运行：\n' "$project_dir"
-printf './build/agent --host 127.0.0.1 --port %s --timeout-ms 130000\n' "$server_port"
+startup_elapsed=$((SECONDS - startup_started))
+startup_hours=$((startup_elapsed / 3600))
+startup_minutes=$((startup_elapsed / 60 % 60))
+startup_seconds=$((startup_elapsed % 60))
+if (( startup_hours > 0 )); then
+    startup_duration="${startup_hours}h${startup_minutes}m${startup_seconds}s"
+elif (( startup_minutes > 0 )); then
+    startup_duration="${startup_minutes}m${startup_seconds}s"
+else
+    startup_duration="${startup_seconds}s"
+fi
+printf '启动耗时：%s\n' "$startup_duration" | tee "$run_dir/startup-time.txt"
+echo '服务已就绪，请保持当前终端运行（Ctrl+C 终止服务）'
+echo '另启终端进入任意目录后运行：'
+if [[ "$server_port" == 9000 ]]; then
+    echo '~/.local/bin/ragent'
+else
+    printf '~/.local/bin/ragent --host 127.0.0.1 --port %s\n' "$server_port"
+fi
 printf '服务日志：%s\n' "$run_dir"
 # 任意服务退出时清理另一个服务；Qdrant 及其数据卷保持原状。
 status=0

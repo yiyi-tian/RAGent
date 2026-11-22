@@ -17,5 +17,18 @@ int main(void)
     assert(strcmp(text, "中文\t\n\\u202e\\u009b") == 0);
     free(text);
     assert(terminal_text(NULL, SIZE_MAX) == NULL);
+    char duration[32];
+    terminal_format_duration(4234000, duration);
+    assert(strcmp(duration, "1h 10m 34s") == 0);
+    terminal_format_duration(3600000, duration);
+    assert(strcmp(duration, "1h 0m 0s") == 0);
+    terminal_format_duration(61000, duration);
+    assert(strcmp(duration, "1m 1s") == 0);
+    terminal_format_duration(1999, duration);
+    assert(strcmp(duration, "1s") == 0);
+    terminal_format_duration(999, duration);
+    assert(strcmp(duration, "0s") == 0);
+    terminal_format_duration(-1, duration);
+    assert(strcmp(duration, "0s") == 0);
     return 0;
 }

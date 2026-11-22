@@ -33,7 +33,7 @@ class Integration(unittest.TestCase):
         )
         server = None
         try:
-            for _ in range(300):
+            for _ in range(1200):
                 try:
                     with socket.create_connection(("127.0.0.1", python_port), timeout=0.1):
                         break

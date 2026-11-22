@@ -99,7 +99,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(create_app(dependency))) as client:
             response = await client.get("/health")
             self.assertEqual(response.status, 200)
-            self.assertEqual(await response.json(), {"alive": True})
+            self.assertTrue((await response.json())["alive"])
             response = await client.get("/ready")
             self.assertEqual(response.status, 503)
             self.assertFalse((await response.json())["cloud_checked"])

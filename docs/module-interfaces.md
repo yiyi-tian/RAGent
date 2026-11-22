@@ -3,6 +3,25 @@
 本文描述当前网络、Agent、模型与检索接口。命令策略与执行由客户端C组件承担，工作区为客户端启动目录。
 TCP 帧格式以[协议规范](protocol.md)为准。
 
+## C入口与模块边界
+
+| 模块 | 职责 |
+|---|---|
+| `src/client/main.c` | 命令行入口、locale与信号处理，启动客户端生命周期 |
+| `src/client/options.c` | 启动参数校验与模式映射 |
+| `src/client/transport.c` | Socket、帧收发、超时及命令提案的协议往返 |
+| `src/client/session.c` | 工作区注册、命令执行续行、取消重连、执行记录所有权 |
+| `src/client/ui.c` | Readline、交互指令、回答与详情展示、颜色和累计耗时 |
+| `src/server/main.c` | 命令行入口，解析配置并启动服务 |
+| `src/server/config.c` | 默认配置、JSON配置和命令行参数校验 |
+| `src/server/runtime.c` | 服务生命周期、连接与发送缓冲、epoll循环及完成结果投递 |
+
+对应头文件统一放在`include/client/`和`include/server/`。
+客户端完整`Client`状态只在`session.c`定义，界面只借用会话执行记录；
+服务端`Server`、`Connection`及输出队列只在`runtime.c`定义。
+客户端传输层通过进度回调通知界面，不直接绘制ANSI状态；提案回调交回会话处理，
+避免网络层持有工作区、命令详情或Readline状态。现有线程模型与TCP协议保持不变。
+
 ## C 网络与资源所有权
 
 `Frame` 包含类型、request_id、body 和 body_length；所有者通过 `frame_destroy`
@@ -25,7 +44,8 @@ Python 默认监听 `127.0.0.1:9001`，提供 `POST /agent`：
 HTTP服务使用uvloop事件循环；单进程与固定多进程入口采用相同的事件循环实现。
 
 `--workers 1..4`（环境变量 `RAGENT_AGENT_WORKERS`，默认1）设置固定HTTP工作进程数。
-各进程使用同一端口，独立持有模型客户端、检索线程池和只读手册索引。模型并发与检索线程
+各进程使用同一端口，独立持有模型客户端和检索线程池。全量库按需读取上下文，小集合可持有只读索引。
+模型并发与检索线程
 配置表示整组总量，启动时均分，余数按进程序号分配；不因增加进程而倍增上游并发。
 整组资源初始化并开始监听后才报告启动完成；任一工作进程异常退出时停止整组，交由启动方
 重新启动，不在请求中隐式重试。C网络线程与客户端TCP协议保持原有接口。
@@ -83,11 +103,12 @@ ChatOpenAI，按模式绑定工具，采用非流式、非思考模式，不自�
 `rag.search.search_linux_manual(query, embedding, store, limit=5)`，在工作线程执行同步
 Embedding 与 Qdrant HTTP 请求，避免阻塞事件循环。来源仅投影为协议字段，不泄露内部路径。
 模型证据逐条标注序号及手册来源，避免从正文猜测来源。
-默认 `linux_manual_v4 + context` 在启动时加载只读索引，一次查询 Embedding 后，分别
+默认 `linux_manual_en_v1 + context` 在启动时校验完整同步状态，一次查询Embedding后，分别
 查询段落和条目两种粒度各前 20 条，通过原文位置关联并融合排名，再补齐语境返回最多
 5 条。chunk_id 为锚点，text 可包含同源相关块，score 为排名融合相关性分数。
-单粒度集合的 context 策略仍使用余弦分数。更新集合后需重启 Python 服务；
-vector 策略不加载该索引，直接执行单路向量检索。
+全量英文库按命中块关联最多读取两层上下文，不预载全部正文；已有小集合仍支持只读内存索引。
+单粒度集合的context策略仍使用余弦分数。更新集合后需重启Python服务；
+vector策略不加载索引，直接执行单路向量检索。TCP和在线检索返回字段不变。
 空结果提供未找到资料的说明。请求截止时间与取消状态通过 Context 传播到检索线程；
 每次 HTTP 调用使用剩余时限，分段读取及下一次调用前再次检查。已阻塞的同步调用
 只能等待返回或 Socket 超时，不能强行终止线程；取消后不会继续后续云端调用。
@@ -118,7 +139,8 @@ CLI在线服务持有的模型客户端、检索线程池与执行器在应用�
 
 `POST /tasks`承载CMD和AGENT。初次请求包含query、mode和workspace；恢复请求包含
 C网络线程保存的task_state与按原tool_call ID排序的results。Python工作进程不持有待确认会话。
-模型调用保持实际AIMessage和ToolMessage，最多4轮、每轮4工具，按序执行命令。
+模型调用保持实际AIMessage和ToolMessage，调用上限由RAGENT_MAX_MODEL_CALLS配置；
+每轮至多4工具，最后一次调用只用于收尾，按序执行命令。
 
 Python返回 `kind=command_proposal`、commands和私有state。C网络线程保存state，
 删除其公开副本，生成一次性continuation。客户端只收到命令，不收到模型历史。
@@ -126,8 +148,60 @@ Python返回 `kind=command_proposal`、commands和私有state。C网络线程保
 等待确认最多15分钟，不持有C业务线程或HTTP连接；同连接只允许一个命令任务。
 最多64个保留状态的续行任务，每个私有状态512 KiB；计算和排队累计预算120秒，确认等待另计。
 
-本地C接口 `command_policy`解析完整命令；`local_command`固定工作区描述符、读取本地TTY授权，
+本地C接口 `command_policy`解析完整命令；`local_command`固定工作区描述符、根据本地会话权限决定是否读取TTY授权，
 再调用只读观察器或容器管理器。观察器接收fd3，容器挂载后核对工作区设备号与inode。
-命令结果包含status、effect、exit_code及cleanup_failed；effect=unknown时停止后续命令，
-不得声称回滚。凭证授权不进入TCP，使用凭证时text仅包含输出已隔离的说明。
+命令结果包含status、effect、exit_code及cleanup_failed；execution标识执行生命周期，effect标识变更确定性；正常非零退出可交回模型分析，
+中断或清理失败停止自动续行，不得声称回滚。`run_command(command, cwd=".")`只提出命令，不接收批准或凭证。
+`container_command`接收固定的执行截止时间，使用桥接网络、不注入宿主机凭证。
+`local_command`通过借用结果的回调交付原始输出；客户端按记录复制输出，每条最多64 KiB，会话内保留，
+不在执行函数内直接打印。`/details`仅访问本地缓存。
+所有命令执行前完整显示原文与风险，默认逐项确认；
+`/permissions`仅切换本地会话的确认要求，不改变分级及执行环境；执行使用同一原始命令字符串。
+最终回答使用同一任务的模型续行，不新增判断或润色调用。
 TCP消息与续行流程见[协议](protocol.md)。
+
+
+确认前追问通过`LocalQuestion`回调交回会话层；执行器不连接模型或网络服务。
+会话层用同一连接与任务ID发送COMMAND_QUESTION，独立保存当前本地命令。
+C任务桥保存父状态并持有新的查证状态，等待时不占业务工作线程；结束后恢复父令牌，
+Python只在独立上下文解释与查证，不向未完成的主工具调用历史中插入伪造结果。
+
+客户端保留最多8组会话摘要，通过history可选字段传给在线Agent；C协议层和Python入口均校验角色及字节上限。
+确认期间revise_task只产生替换控制结果，C桥撤销旧令牌，客户端退出旧确认栈后再处理新提案。
+
+native_web模块保留DeepSeek原生联网记录与引用；模型适配器在请求中声明服务端工具，
+将server_tool_calls、reasoning_content和annotations保留到AIMessage.additional_kwargs。
+函数工具与原生工具分开处理，服务端联网记录不伪装成客户端ToolMessage。
+limits模块统一读取RAGENT_MAX_MODEL_CALLS，新任务保存上限，续行和修改任务沿用快照，最后一次不提供工具。
+
+## 会话状态与模型用量
+
+客户端status模块持有本地Session ID和累计统计，会话模块逐个消费提案、终态及追问响应，
+避免替换提案在延迟交付时重复计数。Ctrl+C重连保留Session ID与已知用量，但标记可能缺失的统计。
+/status保留PING/PONG连接检查，输出当前权限和工作目录，不额外调用模型。
+
+Python `/health`通过`model_info`提供模型名和配置容量，不调用云服务。
+C服务启动时读取并缓存，SESSION_READY和PONG附带配置，客户端据此初始化状态。
+Python telemetry模块以ContextVar隔离每次HTTP处理，TrackedModel包裹所有模式和追问的模型调用。
+使用AIMessage.usage_metadata的真实计数，缺失或失败明确标记；不按字符数估算Token。
+响应以可选telemetry传回C服务，C服务透传；追问错误转换时保留该字段。
+DeepSeekModel读取RAGENT_CONTEXT_WINDOW_TOKENS（0为未知），仅用于显示窗口占用，不施加输入限制。
+
+## 模式能力与时间上下文
+
+prompts模块按当前请求模式说明能力，历史中的工具描述不改变当前工具集合。
+CHAT只使用模型原生联网，不提供工作区工具；RAG只检索手册；越权工具调用直接返回切换/agent或/cmd的指引，不执行或伪造工具结果。
+AGENT/CMD的命令仍由客户端中介执行，模型文字和JSON不构成执行事实或授权。
+
+history模块将普通回答保留为AIMessage，将有界的执行与追问摘要单独作为历史资料传入。
+不将内部execution/answer包装当成历史回答示例；用户明确要求JSON时仍按要求输出JSON。
+
+DeepSeekModel在实际发出每次模型请求时追加服务端当前时间、星期和UTC偏移，
+包括工具续行和确认追问；时间不写入跨请求历史，不额外调用模型或联网工具。
+默认按服务端时区解释今天和现在；用户指定其他时区时换算，不假定服务端与客户端时区相同。
+
+普通历史回答可带web_context（至多32 KiB），保留原生联网签名和必要的原始回答。
+RAG只保留普通对话摘要，不恢复历史网页内容或原生联网记录，继续只依据手册证据回答。
+模型适配器将server_tool_calls与reasoning_content原样带回接口，引用只在用户回答中整理展示；
+任务与历史中不裁剪签名，不将私有思考或联网记录直接打印给用户。
+原生联网用量可能覆盖多步推理，此时计费Token继续累计，上下文占用标记未知。

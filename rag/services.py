@@ -1,5 +1,6 @@
 """Embedding 和 Qdrant 的有界 HTTP 接口。"""
 
+import base64
 import hashlib
 import http.client
 from email.message import Message
@@ -9,6 +10,7 @@ import os
 import re
 import socket
 import ssl
+import struct
 import threading
 import time
 from typing import Any, Literal, overload
@@ -49,7 +51,9 @@ def http_opener(url):
 
 
 class ServiceError(Exception):
-    pass
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def initialize_http_clients(clients, lock):
@@ -153,6 +157,28 @@ def direct_response(request, address, timeout, keepalive_seconds):
         raise
 
 
+def http_error_code(error: urllib.error.HTTPError, headers) -> str:
+    """仅保留短错误标识，不输出服务错误正文或请求凭据。"""
+    try:
+        response = json.loads(error.read(4096))
+    except (ValueError, OSError):
+        return ""
+    if not isinstance(response, dict):
+        return ""
+    detail = response.get("error", response)
+    if not isinstance(detail, dict):
+        return ""
+    code = detail.get("code")
+    if not isinstance(code, str) or re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", code) is None:
+        return ""
+    for name, value in (headers or {}).items():
+        if name.lower() in ("authorization", "api-key"):
+            secret = value.removeprefix("Bearer ")
+            if secret and secret in code:
+                return ""
+    return code
+
+
 def request_json(method, url, data=None, headers=None, timeout: float = 20, allow_missing=False):
     payload = (
         None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
@@ -183,27 +209,31 @@ def request_json(method, url, data=None, headers=None, timeout: float = 20, allo
     except RequestExpired:
         raise
     except httpx2.TimeoutException as error:
-        raise ServiceError("HTTP 服务超时") from error
+        raise ServiceError("HTTP 服务超时", retryable=True) from error
     except httpx2.TransportError as error:
-        raise ServiceError("HTTP 服务不可用") from error
+        raise ServiceError("HTTP 服务不可用", retryable=True) from error
     except http.client.HTTPException as error:
-        raise ServiceError("HTTP 服务响应非法或连接中断") from error
+        raise ServiceError("HTTP 服务响应非法或连接中断", retryable=True) from error
     except urllib.error.HTTPError as error:
         try:
             if allow_missing and error.code == 404:
                 return None
+            provider_code = http_error_code(error, headers)
+            detail = f"，{provider_code}" if provider_code else ""
             if error.code in (401, 403):
-                raise ServiceError(f"HTTP 服务认证或权限失败（{error.code}）") from error
+                raise ServiceError(f"HTTP 服务认证或权限失败（{error.code}{detail}）") from error
             if error.code == 429:
-                raise ServiceError("HTTP 服务限流（429）") from error
-            raise ServiceError(f"HTTP 服务返回状态 {error.code}") from error
+                raise ServiceError(f"HTTP 服务限流（429{detail}）", retryable=True) from error
+            raise ServiceError(
+                f"HTTP 服务返回状态 {error.code}{detail}", retryable=500 <= error.code < 600
+            ) from error
         finally:
             error.close()
     except (OSError, TimeoutError) as error:
         reason = getattr(error, "reason", error)
         if isinstance(reason, (TimeoutError, socket.timeout)):
-            raise ServiceError("HTTP 服务超时") from error
-        raise ServiceError("HTTP 服务不可用") from error
+            raise ServiceError("HTTP 服务超时", retryable=True) from error
+        raise ServiceError("HTTP 服务不可用", retryable=True) from error
     if len(raw) > MAX_RESPONSE:
         raise ServiceError("HTTP 响应超过大小限制")
     try:
@@ -252,7 +282,7 @@ class Embedding:
         response = request_json(
             "POST",
             self.base_url + "/embeddings",
-            {"model": self.model, "input": texts},
+            {"model": self.model, "input": texts, "encoding_format": "base64"},
             {"Authorization": "Bearer " + self.api_key},
             self.timeout,
         )
@@ -268,6 +298,15 @@ class Embedding:
             index, vector = item.get("index"), item.get("embedding")
             if type(index) is not int or not 0 <= index < len(texts) or vectors[index] is not None:
                 raise ServiceError("Embedding 响应索引错误")
+            if isinstance(vector, str):
+                try:
+                    raw = base64.b64decode(vector, validate=True)
+                    if not raw or len(raw) % 4:
+                        raise ValueError("向量字节数不是float32的整数倍")
+                    vector = list(struct.unpack(f"<{len(raw) // 4}f", raw))
+                except (ValueError, struct.error) as error:
+                    raise ServiceError("Embedding base64向量格式错误") from error
+            # 百炼旧网关可能仍返回float数组，两者属于同一接口的合法响应格式。
             if (
                 not isinstance(vector, list)
                 or not vector
@@ -296,6 +335,7 @@ class Qdrant:
             raise ValueError("检索策略必须为 vector 或 context")
         self.retrieval_strategy = strategy
         self.search_index: ManualContext | None = None
+        self.lazy_context = False
         self.index_lock = threading.Lock()
         self.verified_collection = None
         self.url = self.base_url + "/collections/" + collection
@@ -332,7 +372,7 @@ class Qdrant:
             raise ServiceError("Qdrant 返回错误状态")
         return result
 
-    def ensure_collection(self, dimension, create=False):
+    def ensure_collection(self, dimension, create=False, metadata=None):
         identity = (self.url, self.model, self.embedding_identity, dimension)
         if self.verified_collection == identity:
             return
@@ -347,6 +387,7 @@ class Qdrant:
                     "metadata": {
                         "ragent_embedding_model": self.model,
                         "ragent_embedding_endpoint_sha256": self.embedding_identity,
+                        **(metadata or {}),
                     },
                 },
             )
@@ -383,7 +424,17 @@ class Qdrant:
         if self.model == "text-embedding-v4":
             expected = 1024
         self._validate_collection(info, expected)
-        if self.retrieval_strategy == "context" and self.search_index is None:
+        metadata = info["result"]["config"].get("metadata", {})
+        if (
+            metadata.get("ragent_manual_scope")
+            and metadata.get("ragent_manual_complete") is not True
+        ):
+            raise ServiceError("英文手册集合尚未完成同步")
+        if (
+            self.retrieval_strategy == "context"
+            and not self.lazy_context
+            and self.search_index is None
+        ):
             raise ServiceError("检索索引尚未加载")
 
     def verify_sources(self, chunks):
@@ -467,13 +518,20 @@ class Qdrant:
                 or not payload["entry"].strip()
             ):
                 raise ValueError
+        for key in ("previous_chunk_id", "next_chunk_id", "parent_chunk_id", "entry_head_chunk_id"):
+            if key in payload and (not isinstance(payload[key], str) or not payload[key]):
+                raise ValueError
         return payload
 
     def prepare_search(self):
-        if self.retrieval_strategy != "context" or self.search_index is not None:
+        if (
+            self.retrieval_strategy != "context"
+            or self.search_index is not None
+            or self.lazy_context
+        ):
             return
         with self.index_lock:
-            if self.search_index is not None:
+            if self.search_index is not None or self.lazy_context:
                 return
             info = self._call("GET")
             try:
@@ -481,6 +539,12 @@ class Qdrant:
             except (KeyError, TypeError) as error:
                 raise ServiceError("Qdrant 索引缺少向量配置") from error
             self.ensure_collection(dimension)
+            metadata = info["result"]["config"].get("metadata", {})
+            if metadata.get("ragent_manual_scope"):
+                if metadata.get("ragent_manual_complete") is not True:
+                    raise ServiceError("英文手册集合尚未完成同步")
+                self.lazy_context = True
+                return
             chunks = []
             offset = None
             while True:
@@ -501,6 +565,48 @@ class Qdrant:
                     raise ServiceError("Qdrant 索引分页异常")
                 offset = next_offset
             self.search_index = ManualContext(chunks)
+
+    def search_context(self, vector, limit):
+        """全量库按命中关联取上下文；每次最多读取两层关联，不持有全库正文。"""
+        coarse, fine = self.search_multigrain(vector, max(20, limit))
+        chunks = {chunk["chunk_id"]: chunk for chunk in coarse + fine}
+        frontier = list(chunks.values())
+        for _ in range(2):
+            expected = {}
+            for chunk in frontier:
+                keys = ["parent_chunk_id", "entry_head_chunk_id"]
+                if chunk["chunking_version"] == "paragraph-v2":
+                    keys.extend(("previous_chunk_id", "next_chunk_id"))
+                for key in keys:
+                    identity = chunk.get(key)
+                    if identity is not None and identity not in chunks:
+                        expected[identity] = (chunk["source"], chunk["document_sha256"])
+            if not expected:
+                break
+            response = self._call(
+                "POST",
+                "/points",
+                {"ids": list(expected), "with_payload": True, "with_vector": False},
+            )
+            frontier = []
+            try:
+                for point in response["result"]:
+                    payload = self._point_payload(point)
+                    identity = str(point["id"])
+                    if payload["chunk_id"] != identity or expected[identity] != (
+                        payload["source"],
+                        payload["document_sha256"],
+                    ):
+                        raise ValueError
+                    chunks[identity] = payload
+                    frontier.append(payload)
+                if any(identity not in chunks for identity in expected):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError) as error:
+                raise ServiceError("Qdrant关联上下文缺失或跨越正文边界") from error
+        index = ManualContext(list(chunks.values()))
+        # 扩库后细粒度首条也可能没有粗粒度候选，不能被半权重压出最终证据。
+        return index.select_multigrain(coarse, fine, limit, fine_weight=1.5)
 
     def search(self, vector, limit, chunking_version=None):
         request = {"query": vector, "limit": limit, "with_payload": True}
@@ -565,7 +671,7 @@ def configured_services():
     embedding = Embedding(base_url, model, key)
     store = Qdrant(
         os.environ.get("RAGENT_QDRANT_URL", "http://127.0.0.1:6333"),
-        os.environ.get("RAGENT_QDRANT_COLLECTION", "linux_manual_v4"),
+        os.environ.get("RAGENT_QDRANT_COLLECTION", "linux_manual_en_v1"),
         model,
         base_url,
         strategy=os.environ.get("RAGENT_RETRIEVAL_STRATEGY", "context"),

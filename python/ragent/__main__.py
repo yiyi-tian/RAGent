@@ -8,27 +8,27 @@ import json
 from functools import partial
 import math
 import os
-import re
 
 from aiohttp import web
 import uvloop
 from rag.services import ServiceError
-from .agent import RetrievalError, answer
+from .agent import MockModel, RetrievalError, answer
 from .errors import ModelError
 from .model import DeepSeekModel
+from .limits import model_call_limit
+from .telemetry import TrackedModel, model_metadata, telemetry_middleware
 from .retrieval import create_retriever
-from .tools.commands import CommandError
-from .tools.workspace import SandboxExecutor, SessionContext
 
 
 def create_app(
     retriever=None,
     model=None,
     timeout=10,
-    executor=None,
-    sandbox_maintenance=True,
     client_commands=False,
 ):
+    model_call_limit()
+    tracked_model = TrackedModel(model if model is not None else MockModel())
+
     async def handle(request):
         try:
             data = await request.json()
@@ -53,33 +53,15 @@ def create_app(
                 {"code": "INVALID_REQUEST", "message": "timeout_ms 必须为 1 至 600000 的整数"},
                 status=400,
             )
-        session = None
-        context = data.get("session")
-        if context is not None:
-            if (
-                not isinstance(context, dict)
-                or set(context) != {"server_id", "connection_id"}
-                or not isinstance(context.get("server_id"), str)
-                or re.fullmatch(r"[a-f0-9]{32}", context["server_id"]) is None
-                or not isinstance(context.get("connection_id"), str)
-                or re.fullmatch(r"[1-9][0-9]{0,19}", context["connection_id"]) is None
-            ):
-                return web.json_response(
-                    {"code": "INVALID_REQUEST", "message": "连接上下文非法"}, status=400
-                )
-            session = SessionContext(
-                context["server_id"], context["connection_id"], data["request_id"]
-            )
         request_timeout = timeout if remaining_ms is None else min(timeout, remaining_ms / 1000)
         try:
             result = await answer(
                 data["query"],
                 data["mode"],
                 retriever=retriever,
-                model=model,
+                model=tracked_model,
                 timeout=request_timeout,
-                executor=executor,
-                session=session,
+                history=data.get("history"),
             )
         except (ValueError, KeyError, TypeError):
             return web.json_response(
@@ -106,14 +88,10 @@ def create_app(
         return web.json_response(result, dumps=partial(json.dumps, ensure_ascii=False))
 
     async def health(request):
-        return web.json_response({"alive": True})
+        return web.json_response({"alive": True, "model_info": model_metadata(model)})
 
     async def ready(request):
         commands = "client" if client_commands else "mock"
-        if isinstance(executor, SandboxExecutor):
-            commands = "sandbox"
-        elif executor is not None:
-            commands = "local"
         status = {
             "ready": True,
             "model": "mock" if model is None else "configured",
@@ -121,14 +99,6 @@ def create_app(
             "retrieval": "mock" if retriever is None else "qdrant",
             "commands": commands,
         }
-        if executor is not None:
-            try:
-                executor.check_ready()
-                if isinstance(executor, SandboxExecutor):
-                    await asyncio.wait_for(executor.probe(), 3)
-            except (ValueError, CommandError, TimeoutError):
-                status["ready"] = False
-                status["commands"] = "unavailable"
         if retriever is not None:
             check = getattr(retriever, "check_ready", None)
             if check is None:
@@ -143,48 +113,13 @@ def create_app(
                     status["retrieval"] = "unavailable"
         return web.json_response(status, status=200 if status["ready"] else 503)
 
-    async def sync_sessions(request):
-        if not isinstance(executor, SandboxExecutor):
-            return web.json_response({"ok": False}, status=503)
-        try:
-            snapshot = await request.json()
-            if not isinstance(snapshot, dict):
-                raise ValueError("快照必须为对象")
-            await executor.sync(snapshot)
-        except ValueError:
-            return web.json_response({"ok": False}, status=400)
-        except CommandError as error:
-            logging.getLogger(__name__).warning("工作区维护失败 code=%s", error.code)
-            return web.json_response({"ok": False, "code": error.code}, status=503)
-        return web.json_response({"ok": True})
-
-    async def maintain_sandboxes(app):
-        sandbox_executor = executor
-        assert isinstance(sandbox_executor, SandboxExecutor)
-
-        async def maintain():
-            while True:
-                await asyncio.sleep(2)
-                try:
-                    await sandbox_executor.probe()
-                except CommandError as error:
-                    logging.getLogger(__name__).warning("沙箱对账失败 code=%s", error.code)
-
-        task = asyncio.create_task(maintain())
-        yield
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    app = web.Application(client_max_size=1024 * 1024)
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[telemetry_middleware(model)])
     app.router.add_get("/health", health)
     app.router.add_get("/ready", ready)
     app.router.add_post("/agent", handle)
     from .tasks import install_task_route
 
-    install_task_route(app, model, retriever, timeout)
-    app.router.add_post("/internal/sessions/sync", sync_sessions)
-    if isinstance(executor, SandboxExecutor) and sandbox_maintenance:
-        app.cleanup_ctx.append(maintain_sandboxes)
+    install_task_route(app, tracked_model, retriever, timeout)
     return app
 
 
@@ -197,6 +132,10 @@ def main():
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--workers", type=int, default=os.environ.get("RAGENT_AGENT_WORKERS", "1"))
     args = parser.parse_args()
+    try:
+        model_call_limit()
+    except ValueError as error:
+        parser.error(str(error))
     if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
         parser.error("请求总时限必须是有限正数")
     if not 1 <= args.workers <= 4:
@@ -215,7 +154,6 @@ def main():
         }
         supervise(args.host, args.port, options)
         return
-    executor = None
     retriever = create_retriever() if args.retrieval == "qdrant" else None
     try:
         model = DeepSeekModel() if args.model == "deepseek" else None
@@ -223,11 +161,11 @@ def main():
         if retriever is not None:
             uvloop.run(retriever.close())
         raise
-    app = create_app(retriever, model, args.request_timeout, executor, client_commands=True)
+    app = create_app(retriever, model, args.request_timeout, client_commands=True)
 
     async def close_resources(app):
         async with AsyncExitStack() as resources:
-            for resource in (retriever, model, executor):
+            for resource in (retriever, model):
                 if resource is not None:
                     resources.push_async_callback(resource.close)
 

@@ -17,7 +17,21 @@ for binary in agent ragent-observe ragent-policy ragent-reaper; do
     mv -f -- "$staging/libexec/ragent/$binary" "$prefix/libexec/ragent/$binary"
 done
 wrapper=$(mktemp "$prefix/bin/.ragent-XXXXXX")
-printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$prefix/libexec/ragent/agent" > "$wrapper"
+printf '#!/usr/bin/env bash\nset -euo pipefail\nenv_file=%q\nclient=%q\n' \
+    "$project_dir/.env" "$prefix/libexec/ragent/agent" > "$wrapper"
+cat >> "$wrapper" <<'WRAPPER'
+# 在子Shell读取受信任的部署配置，仅将两项命令代理传给客户端。
+if [[ -f $env_file ]]; then
+    proxy_settings=$(
+        source "$env_file" >/dev/null || exit
+        printf '%s\n%s\n' "${RAGENT_COMMAND_HTTP_PROXY:-}" "${RAGENT_COMMAND_HTTPS_PROXY:-}"
+    )
+    mapfile -t proxy_values <<< "$proxy_settings"
+    export RAGENT_COMMAND_HTTP_PROXY="${RAGENT_COMMAND_HTTP_PROXY-${proxy_values[0]:-}}"
+    export RAGENT_COMMAND_HTTPS_PROXY="${RAGENT_COMMAND_HTTPS_PROXY-${proxy_values[1]:-}}"
+fi
+exec "$client" "$@"
+WRAPPER
 chmod 0755 "$wrapper"
 mv -f -- "$wrapper" "$prefix/bin/ragent"
 unit="$HOME/.config/systemd/user/ragent-command-reaper.service"

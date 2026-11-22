@@ -39,6 +39,20 @@ static void risk(Analysis *analysis, int level, const char *reason)
     json_object_array_add(analysis->risks, json_object_new_string(reason));
 }
 
+/* 说明静态识别出的操作对象；仅丰富展示，不改变策略等级与执行环境。 */
+static void risk_target(Analysis *analysis, int level, const char *operation, const char *target)
+{
+    size_t capacity = strlen(operation) + strlen(target) + 16;
+    char *description = malloc(capacity);
+    if (description == NULL) {
+        risk(analysis, level, operation);
+        return;
+    }
+    snprintf(description, capacity, "%s：%s", operation, target);
+    risk(analysis, level, description);
+    free(description);
+}
+
 static bool type_is(TSNode node, const char *type)
 {
     return strcmp(ts_node_type(node), type) == 0;
@@ -290,7 +304,7 @@ static void inspect_command(TSNode node, Analysis *analysis)
     bool static_arguments = true;
     for (uint32_t index = 0; index < children; ++index) {
         TSNode child = ts_node_named_child(node, index);
-        if (type_is(child, "file_redirect")) {
+        if (type_is(child, "file_redirect") || type_is(child, "heredoc_redirect")) {
             continue;
         }
         if (count == 128 || (words[count] = literal(child, analysis->source)) == NULL) {
@@ -331,6 +345,15 @@ static void inspect_command(TSNode node, Analysis *analysis)
         "sftp",
         NULL,
     };
+    const char *const compilers[] = {
+        "gcc",
+        "g++",
+        "cc",
+        "c++",
+        "clang",
+        "clang++",
+        NULL,
+    };
     if (in_list(program, network)) {
         risk(analysis, 3, "可能访问外部网络、引入第三方代码或改变外部系统");
     } else if (in_list(program, writers)) {
@@ -362,12 +385,28 @@ static void inspect_command(TSNode node, Analysis *analysis)
                 }
             }
         }
+
+    } else if (in_list(program, compilers)) {
+        const char *output = NULL;
+        for (size_t index = 1; index + 1 < count; ++index) {
+            if (strcmp(words[index], "-o") == 0) {
+                output = words[index + 1];
+                break;
+            }
+        }
+        if (output != NULL) {
+            risk_target(analysis, 3, "编译源码，可能生成或覆盖文件", output);
+        } else {
+            risk(analysis, 3, "编译源码，可能生成或覆盖文件并执行额外构建步骤");
+        }
+    } else if (strncmp(program, "./", 2) == 0) {
+        risk_target(analysis, 3, "运行工作区程序，可能修改文件或访问网络", program);
     } else if (!in_list(program, observers)) {
         risk(analysis, 3, "解释器、项目代码或未知程序无法静态证明为只读");
     }
     for (size_t index = 1; index < count; ++index) {
         if (policy_protected_path(words[index])) {
-            risk(analysis, 3, "涉及凭证或受保护文件，需单独授权");
+            risk(analysis, 3, "涉及受保护文件，在执行环境中不可访问");
         }
         if (strcmp(program, "find") == 0
             && (strncmp(words[index], "-exec", 5) == 0 || strncmp(words[index], "-ok", 3) == 0
@@ -405,11 +444,45 @@ static void inspect_node(TSNode node, Analysis *analysis, unsigned depth)
     const char *type = ts_node_type(node);
     if (strcmp(type, "command") == 0) {
         inspect_command(node, analysis);
+    } else if (strcmp(type, "heredoc_redirect") == 0) {
+        bool quoted = false;
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t index = 0; index < count; ++index) {
+            TSNode child = ts_node_named_child(node, index);
+            if (type_is(child, "heredoc_start")) {
+                size_t begin = ts_node_start_byte(child);
+                size_t end = ts_node_end_byte(child);
+                char quote = analysis->source[begin];
+                quoted = end >= begin + 2 && (quote == '\'' || quote == '"') &&
+                    analysis->source[end - 1] == quote;
+            }
+        }
+        if (!quoted) {
+            risk(analysis, 3, "未引用的heredoc可能包含Shell展开");
+        } else if (analysis->level < 2) {
+            risk(analysis, 2, "多行输入命令需确认后执行");
+        }
+        for (uint32_t index = 0; index < count; ++index) {
+            TSNode child = ts_node_named_child(node, index);
+            if (type_is(child, "heredoc_start") || type_is(child, "heredoc_end") ||
+                (quoted && type_is(child, "heredoc_body"))) {
+                continue;
+            }
+            inspect_node(child, analysis, depth + 1);
+        }
+        return;
     } else if (strcmp(type, "file_redirect") == 0) {
         const char *start = analysis->source + ts_node_start_byte(node);
         size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
         if (memchr(start, '>', length) != NULL) {
-            risk(analysis, 2, "包含文件输出重定向，可能覆盖或追加工作区文件");
+            TSNode destination = ts_node_child_by_field_name(node, "destination", 11);
+            char *target = literal(destination, analysis->source);
+            if (target != NULL && !type_is(destination, "number")) {
+                risk_target(analysis, 2, "写入文件，可能覆盖或追加内容", target);
+            } else {
+                risk(analysis, 2, "包含文件输出重定向，可能覆盖或追加工作区文件");
+            }
+            free(target);
         } else {
             risk(analysis, 3, "输入重定向须由容器解释，不能直接交给宿主机Shell");
         }

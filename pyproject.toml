@@ -27,11 +27,12 @@ dev = [
 [project.scripts]
 ragent-server = "ragent.__main__:main"
 ragent-manual = "rag.__main__:main"
+ragent-knowledge = "rag.snapshot:main"
 ragent-evaluate = "tools.evaluate_rag:main"
 ragent-evaluate-evidence = "tools.evaluate_evidence:main"
 
 [tool.setuptools]
-packages = ["ragent", "ragent.tools", "rag", "tools"]
+packages = ["ragent", "rag", "tools"]
 package-dir = { ragent = "python/ragent", rag = "rag", tools = "tools" }
 
 [tool.black]
@@ -41,5 +42,7 @@ target-version = ["py311"]
 [tool.pyright]
 include = ["python/ragent", "rag", "tools", "tests"]
 extraPaths = ["python", "."]
+venvPath = "."
+venv = ".venv"
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

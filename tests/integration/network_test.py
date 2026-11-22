@@ -1,10 +1,12 @@
 """网络黑盒验收：独立构造线上帧，不复用客户端或服务器编解码实现。"""
 
 import concurrent.futures
+from contextlib import contextmanager
 import errno
 import json
 import os
 import pty
+import re
 import resource
 import select
 import signal
@@ -304,7 +306,10 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertEqual(result.stdout.strip(), "server received: --help")
 
     def test_client_repl(self):
-        script = "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n/back\n/cmd\n/list\nthird\n/back\n/status\n/exit\n"
+        script = (
+            "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n"
+            "/back\n/cmd\n/list\nthird\n/back\n/status\n/exit\n"
+        )
         result = self.client(input=script)
         self.assertEqual(result.returncode, 0, result.stderr)
         for query in ("普通输入", "first", "one-shot", "second", "third"):
@@ -312,12 +317,23 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertIn("  ____      _    ____", result.stdout)
         self.assertNotIn("第一阶段", result.stdout)
         self.assertIn("检索 Linux 手册后回答", result.stdout)
-        self.assertIn("工作区为本客户端启动目录", result.stdout)
-        self.assertIn("拒绝即结束整个任务", result.stdout)
-        self.assertIn("默认使用 Agent 模式", result.stdout)
+        self.assertIn("未知命令，输入 /help 查看帮助。", result.stdout)
+        self.assertNotIn("命令工具：run_command", result.stdout)
+        self.assertNotIn("[问题]", result.stdout)
+        self.assertNotIn("不带问题时切换模式", result.stdout)
+        help_rows = []
+        for line in result.stdout.splitlines():
+            if line.startswith("/"):
+                help_rows.append(line)
+        self.assertEqual(len(help_rows), 11)
+        for row in help_rows:
+            command, description = row.split(maxsplit=1)
+            self.assertEqual(row, f"{command:<14}{description}")
+        self.assertNotIn("/list", "\n".join(help_rows))
+        self.assertIn("默认使用 agent 模式", result.stdout.casefold())
         self.assertIn("agent>", result.stdout)
         self.assertIn("chat>", result.stdout)
-        self.assertIn("未检查依赖服务", result.stdout)
+        self.assertIn("服务连接   : 正常", result.stdout)
 
     def test_agent_is_default_repl_mode(self):
         result = self.client(input="问题直接发给Agent\n/exit\n")
@@ -436,6 +452,170 @@ os.execv(sys.argv[1], sys.argv[1:])
 
 
 class ClientPeerTests(unittest.TestCase):
+    @contextmanager
+    def interactive_peer(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            listener.settimeout(5)
+            master, slave = pty.openpty()
+            process = subprocess.Popen(
+                [CLIENT, "--remote-only", "--port", str(listener.getsockname()[1])],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=dict(os.environ, TERM="xterm", LC_ALL="C.UTF-8", INPUTRC="/dev/null"),
+            )
+            os.close(slave)
+            try:
+                yield listener, master, process
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                os.close(master)
+
+    def read_terminal(self, master, expected):
+        output = bytearray()
+        deadline = time.monotonic() + 5
+        while expected.encode() not in output:
+            self.assertLess(time.monotonic(), deadline, output)
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 65536))
+        return output.decode()
+
+    def test_interactive_unicode_editing_history_and_input_cancel(self):
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                # 在两个汉字之间插入，退格一次删除完整汉字。
+                os.write(master, "甲乙丙".encode() + b"\x1b[D\x7f" + "中\n".encode())
+                kind, request_id, body = receive(connection)
+                self.assertEqual((kind, body), (4, {"query": "甲中丙"}))
+                connection.sendall(frame(100, request_id, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                # 上箭头恢复提问，Home/右箭头/Delete从中间删除。
+                os.write(master, b"\x1b[A\x01\x1b[C\x1b[3~\n")
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "甲丙")
+                connection.sendall(frame(100, request_id, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                # Ctrl+U在行中也能清空整行，长中文输入不留下残余字节。
+                os.write(master, ("中文" * 100).encode() + b"\x01\x1b[C\x15")
+                os.write(master, "清空后\n".encode())
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "清空后")
+                connection.sendall(frame(100, request_id, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, ("中文" * 100).encode() + b"\x7f" * 200)
+                os.write(master, "全部退格后\n".encode())
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "全部退格后")
+                connection.sendall(frame(100, request_id, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, "草稿".encode() + b"\x1b[A\x1b[B\n")
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "草稿")
+                connection.sendall(frame(100, request_id, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, "不发送的输入".encode())
+                process.send_signal(signal.SIGINT)
+                cancelled = self.read_terminal(master, "agent>")
+                self.assertNotIn("已取消当前输入", cancelled)
+                self.assertIsNone(process.poll())
+                os.write(master, b"/exit\n")
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_interactive_multiline_editing_and_history(self):
+        sequences = (b"\x1b\r", b"\x1b\n", b"\x1b[13;2u", b"\x1b[27;2;13~")
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                for sequence in sequences:
+                    os.write(master, "第一行".encode() + sequence + "第二行".encode())
+                    edited = self.read_terminal(master, "第二行")
+                    self.assertIn("\r\n", edited)
+                    self.assertNotIn("^J", edited)
+                    # 换行只能编辑输入，不能提前发送请求。
+                    self.assertFalse(select.select([connection], [], [], 0.1)[0])
+                    os.write(master, b"\r")
+                    _, request_id, body = receive(connection)
+                    self.assertEqual(body["query"], "第一行\n第二行")
+                    connection.sendall(
+                        frame(100, request_id, dump({"text": "多行回答", "sources": []}))
+                    )
+                    self.read_terminal(master, "agent>")
+                os.write(master, b"\x1b[A\r")
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "第一行\n第二行")
+                connection.sendall(frame(100, request_id, dump({"text": "回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, "待清空".encode() + sequences[0] + "第二行".encode())
+                os.write(master, b"\x15" + "清空后".encode() + b"\r")
+                _, request_id, body = receive(connection)
+                self.assertEqual(body["query"], "清空后")
+                connection.sendall(frame(100, request_id, dump({"text": "回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, b"/exit\r")
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_interactive_elapsed_covers_fragmented_response(self):
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                os.write(master, "计时测试\n".encode())
+                _, request_id, _ = receive(connection)
+                self.read_terminal(master, "等待服务响应")
+                response = frame(100, request_id, dump({"text": "计时回答", "sources": []}))
+                connection.sendall(response[:10])
+                time.sleep(0.6)
+                waiting = self.read_terminal(master, "等待服务响应")
+                connection.sendall(response[10:20])
+                time.sleep(0.6)
+                waiting += self.read_terminal(master, "等待服务响应")
+                # 收到半包后，清除控制码始终紧跟新状态，而不是留下空白行。
+                for update in waiting.split("\x1b[2K")[1:]:
+                    self.assertIn("等待服务响应", update)
+                connection.sendall(response[20:])
+                answer = self.read_terminal(master, "agent>")
+                self.assertIn("计时回答", answer)
+                duration = re.search(r"总耗时：(?:(\d+)h)?(?:(\d+)m)?(\d+)s", answer)
+                self.assertIsNotNone(duration, answer)
+                assert duration is not None
+                seconds = sum(
+                    int(value or 0) * unit for value, unit in zip(duration.groups(), (3600, 60, 1))
+                )
+                self.assertGreaterEqual(seconds, 1)
+                os.write(master, b"/exit\n")
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_interactive_request_cancel_reconnects(self):
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                os.write(master, "等待回答\n".encode())
+                receive(connection)
+                process.send_signal(signal.SIGINT)
+                with listener.accept()[0] as replacement:
+                    replacement.settimeout(5)
+                    self.read_terminal(master, "agent>")
+                    self.assertEqual(connection.recv(1), b"")
+                    os.write(master, "新的提问\n".encode())
+                    _, request_id, body = receive(replacement)
+                    self.assertEqual(body["query"], "新的提问")
+                    self.assertEqual(body["history"][0]["content"], "等待回答")
+                    self.assertIn("用户中断", body["history"][1]["content"])
+                    replacement.sendall(
+                        frame(100, request_id, dump({"text": "新回答", "sources": []}))
+                    )
+                    self.read_terminal(master, "agent>")
+                    os.write(master, b"/exit\n")
+                    self.assertEqual(process.wait(timeout=5), 0)
+
     def run_peer(self, response, timeout_ms=500, mode="chat", expected_type=1):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -580,7 +760,7 @@ class ClientPeerTests(unittest.TestCase):
                             break
                         output.extend(chunk)
                     text = output.decode()
-                    self.assertIn("秒", text)
+                    self.assertRegex(text, r"等待服务响应 \d+s")
                     self.assertGreater(text.rfind("\x1b[2K"), text.index("等待服务响应"))
                     if outcome == "success":
                         self.assertEqual(process.returncode, 0, text)

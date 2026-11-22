@@ -73,7 +73,7 @@ if [[ ${TEST_NEW_QDRANT:-} == 1 && "$*" == *'--max-time 2'* ]]; then exit 1; fi
         self.program(
             ".venv/bin/ragent-manual",
             """#!/bin/bash
-if [[ $1 == import ]]; then echo import >> import.calls; fi
+if [[ $1 == import ]]; then echo "$*" >> import.calls; fi
 if [[ $1 == search ]]; then
     echo search >> search.calls
     result=${TEST_SEARCH_RESULT:-}
@@ -105,6 +105,8 @@ with socket.socket() as listener:
         self.program("build/ragent-observe", "#!/bin/sh\nexit 0\n")
         (self.root / "rag/__init__.py").write_text("")
         (self.root / "rag/services.py").write_text("""
+import os
+
 class ServiceError(Exception):
     pass
 
@@ -116,13 +118,22 @@ class Embedding:
 class Store:
     def _call(self, method, path="", data=None):
         if path:
-            return {"result": {"count": 2}}
-        return {"result": {"config": {"params": {"vectors": {"size": 1024}}}}}
+            return {"result": {"count": 0 if os.environ.get("TEST_EMPTY") else 2}}
+        metadata = {}
+        if os.environ.get("TEST_INCOMPLETE") == "1":
+            metadata = {"ragent_manual_scope": "test", "ragent_manual_complete": False}
+        return {"result": {"config": {"params": {"vectors": {"size": 1024}},
+                                      "metadata": metadata}}}
     def ensure_collection(self, dimension):
         pass
 
 def configured_services():
     return Embedding(), Store()
+""")
+
+        (self.root / "rag/snapshot.py").write_text("""
+from pathlib import Path
+Path("restore.calls").write_text("restore")
 """)
 
     def program(self, name, text):
@@ -136,12 +147,20 @@ def configured_services():
     def test_daily_start_skips_install_build_and_cloud(self):
         self.check_start(deploy=False)
 
-    def check_start(self, deploy):
+    def test_deploy_accepts_legacy_confirmation_without_import(self):
+        self.check_start(deploy=True, confirm=True)
+
+    def check_start(self, deploy, confirm=False):
         if deploy:
             self.env["TEST_NEW_QDRANT"] = "1"
         with tempfile.TemporaryFile() as output:
+            arguments = ["bash", "scripts/start.sh"]
+            if deploy:
+                arguments.append("--deploy")
+            if confirm:
+                arguments.append("--yes")
             process = subprocess.Popen(
-                ["bash", "scripts/start.sh"] + (["--deploy"] if deploy else []),
+                arguments,
                 cwd=self.root,
                 env=self.env,
                 stdout=output,
@@ -155,13 +174,26 @@ def configured_services():
                     self.assertIsNone(process.poll(), text)
                     time.sleep(0.05)
                 else:
-                    self.fail("受控服务未启动")
+                    self.fail(f"受控服务未启动，日志：\n{text}")
+                self.assertRegex(text, r"启动耗时：(?:(\d+)h)?(?:(\d+)m)?\d+s")
+                records = list((self.root / "artifacts").glob("deploy-*/startup-time.txt"))
+                self.assertEqual(len(records), 1)
+                self.assertRegex(records[0].read_text(), r"^启动耗时：.*s\n$")
                 if deploy:
-                    self.assertTrue((self.root / "import.calls").exists())
+                    self.assertIn("预构建知识库", text)
+                    self.assertTrue((self.root / "restore.calls").exists())
+                    self.assertFalse((self.root / "import.calls").exists())
+                    self.assertFalse((self.root / "search.calls").exists())
                     self.assertIn("volume create", (self.root / "docker.calls").read_text())
                     self.assertIn("run -d", (self.root / "docker.calls").read_text())
                 else:
-                    for name in ("import.calls", "search.calls", "build.calls", "install.calls"):
+                    for name in (
+                        "import.calls",
+                        "search.calls",
+                        "restore.calls",
+                        "build.calls",
+                        "install.calls",
+                    ):
                         self.assertFalse((self.root / name).exists(), name)
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(timeout=15), 143)
@@ -173,8 +205,8 @@ def configured_services():
                     process.terminate()
                     process.wait(timeout=15)
 
-    def test_skip_import_rejects_empty_collection(self):
-        self.env["TEST_SEARCH_RESULT"] = "[]"
+    def test_legacy_skip_import_still_rejects_empty_collection(self):
+        self.env["TEST_EMPTY"] = "1"
         result = subprocess.run(
             ["bash", "scripts/start.sh", "--deploy", "--skip-import"],
             cwd=self.root,
@@ -186,6 +218,27 @@ def configured_services():
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("知识库为空", result.stderr)
         self.assertFalse((self.root / "import.calls").exists())
+
+    def test_daily_start_rejects_incomplete_import_without_cloud_calls(self):
+        self.env["TEST_INCOMPLETE"] = "1"
+        result = subprocess.run(
+            ["bash", "scripts/start.sh"],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("入库尚未完成", result.stderr)
+        for name in (
+            "import.calls",
+            "search.calls",
+            "restore.calls",
+            "build.calls",
+            "install.calls",
+        ):
+            self.assertFalse((self.root / name).exists(), name)
 
     def test_occupied_port_stops_before_import(self):
         with socket.socket() as listener:

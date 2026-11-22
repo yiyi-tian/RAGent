@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.validate_cmd import Budget, source_hit
+from tools.validate_cmd import Budget, observation_proposal, source_hit
 
 
 class CmdBudgetTests(unittest.TestCase):
@@ -35,6 +35,16 @@ class CmdBudgetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Budget(path, "precheck").reserve("embedding")
             self.assertEqual(json.loads(path.read_text())["used"], {"model": 80, "embedding": 40})
+
+
+class ObservationAuthorizationTests(unittest.TestCase):
+    def test_auto_validation_rejects_every_command_except_exact_pwd(self):
+        self.assertTrue(observation_proposal({"commands": [{"command": "pwd", "cwd": "."}]}))
+        for command in ("pwd; touch changed", "curl https://example.com", "touch changed", "ls"):
+            self.assertFalse(observation_proposal({"commands": [{"command": command, "cwd": "."}]}))
+        self.assertFalse(observation_proposal({"commands": [{"command": "pwd", "cwd": ".."}]}))
+        for commands in (None, [], [None], [{"command": "pwd"}], "pwd"):
+            self.assertFalse(observation_proposal({"commands": commands}))
 
 
 class SourceVerdictTests(unittest.TestCase):

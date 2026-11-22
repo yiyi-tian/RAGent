@@ -19,7 +19,11 @@ def _run(command, **kwargs):
             command, check=True, capture_output=True, text=True, timeout=15, **kwargs
         ).stdout
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError(f"无法处理手册：{command[0]}") from error
+        detail = getattr(error, "stderr", None)
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        message = detail.strip() if detail else str(error)
+        raise ValueError(f"无法处理手册：{command[0]}：{message[:1000]}") from error
 
 
 def find_manual(name, root=MAN_ROOT):

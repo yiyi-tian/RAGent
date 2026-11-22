@@ -1,8 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include "client/terminal.h"
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 char *terminal_text(const unsigned char *data, size_t length)
 {
@@ -75,4 +78,34 @@ int terminal_write(FILE *output, const unsigned char *data, size_t length)
     int status = fputs(text, output) < 0 ? -1 : 0;
     free(text);
     return status;
+}
+
+int terminal_command_write(FILE *output, const unsigned char *data, size_t length)
+{
+    const char *term = getenv("TERM");
+    bool color = isatty(fileno(output)) && getenv("NO_COLOR") == NULL
+        && (term == NULL || strcmp(term, "dumb") != 0);
+    if (color && fputs("\033[1;38;2;102;204;255m", output) < 0) {
+        return -1;
+    }
+    int status = terminal_write(output, data, length);
+    if (color && fputs("\033[0m", output) < 0) {
+        status = -1;
+    }
+    return status;
+}
+
+void terminal_format_duration(int64_t milliseconds, char output[32])
+{
+    int64_t seconds = milliseconds > 0 ? milliseconds / 1000 : 0;
+    int64_t hours = seconds / 3600;
+    int64_t minutes = seconds / 60 % 60;
+    seconds %= 60;
+    if (hours > 0) {
+        snprintf(output, 32, "%" PRId64 "h %" PRId64 "m %" PRId64 "s", hours, minutes, seconds);
+    } else if (minutes > 0) {
+        snprintf(output, 32, "%" PRId64 "m %" PRId64 "s", minutes, seconds);
+    } else {
+        snprintf(output, 32, "%" PRId64 "s", seconds);
+    }
 }
