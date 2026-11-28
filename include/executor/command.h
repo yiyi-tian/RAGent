@@ -14,6 +14,8 @@ typedef bool (*CommandMonitor)(void *context);
 
 #define COMMAND_OUTPUT_LIMIT 16384U
 #define COMMAND_CAPTURE_LIMIT 131072U
+#define COMMAND_OBSERVE_TIMEOUT_MS 60000U
+#define COMMAND_CONTAINER_TIMEOUT_MS 300000U
 
 typedef struct {
     const char *code;

@@ -22,7 +22,7 @@
 | 入口 | 用途 | 前置条件与用量 |
 |---|---|---|
 | `tests/benchmark/network_benchmark.py` | 固定响应吞吐与延迟基准 | 已构建C服务；无云端调用 |
-| `connection_scale.py` | 千连接PING与接入测量 | 已构建C服务；无云端调用 |
+| `connection_scale.py` | 千连接HTTP健康检查与接入测量 | 已构建C服务；无云端调用 |
 | `overload_probe.py` | 连接复用/冷连接过载对照 | 已构建C服务；无云端调用 |
 | `controlled_scale.py` | 本地受控模型的业务并发与过载 | Qdrant与冻结查询向量；无云端调用 |
 | `reliability.py` | 隔离故障恢复与持续运行 | Docker、已有Qdrant与冻结查询向量；无云端调用 |
@@ -39,7 +39,7 @@ Python工具在仓库根目录通过`.venv/bin/python -m tools.<模块名> --hel
 
 | 入口 | 用途 | 前置条件与用量 |
 |---|---|---|
-| `evaluate_rag.py` | 来源级检索评测 | 当前知识库；调用Embedding |
+| `evaluate_rag.py` | 来源级检索评测，`--documents`启用文档联合评测 | 当前知识库；每题调用一次Embedding |
 | `evaluate_evidence.py` | 首版证据块对照 | 对应首版快照和集合；调用Embedding |
 | `compare_rag.py` | 冻结语料、候选分块对照与公共评测逻辑 | 原始手册和对应集合；评测可能调用Embedding，`--answers`调用模型 |
 | `diagnose_retrieval.py` | 使用冻结向量定位召回/排序问题 | 匹配的语料与查询向量缓存；不调用云端 |
@@ -57,3 +57,5 @@ Python工具在仓库根目录通过`.venv/bin/python -m tools.<模块名> --hel
 `--case 1..4`选择用例，`--phase`按precheck/formal/fix分别记录并限制预算。
 仅在明确允许云端调用时运行；不要删除或重置账本来重复付费测试。使用方式与本轮结果见
 [CMD验证](../docs/testing.md#分级命令与容器验证)。
+
+`http-load.lua`为wrk提供POST JSON请求；固定响应接入测量步骤见[验证说明](../docs/testing.md#http接入与压测)。

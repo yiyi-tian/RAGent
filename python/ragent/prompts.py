@@ -14,7 +14,7 @@ def mode_instruction(mode: str, local_commands: bool = False) -> str:
         )
     elif mode == "rag":
         scope = (
-            "当前为RAG手册问答模式，仅能检索Linux手册，不能访问工作区、执行命令或操作文件。"
+            "当前为RAG知识库问答模式，仅能检索Linux手册及导入的PDF/Markdown，不能访问工作区、执行命令或操作文件。"
             "实际查看或修改工作区的请求应提示改用/agent或/cmd；不得把手册检索说成文件查证。"
         )
     elif local_commands:

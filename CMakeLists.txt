@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(RAGent VERSION 0.1.0 LANGUAGES C)
+project(RAGent VERSION 0.2.0 LANGUAGES C)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "RAGent currently requires Linux")
@@ -17,9 +17,11 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(READLINE REQUIRED IMPORTED_TARGET readline)
 
-add_library(agent-common src/protocol/protocol.c src/net/socket.c)
+add_library(http-parser STATIC third_party/picohttpparser/picohttpparser.c)
+target_include_directories(http-parser PUBLIC third_party/picohttpparser)
+add_library(agent-common src/protocol/protocol.c src/protocol/http.c src/net/socket.c)
 target_include_directories(agent-common PUBLIC "${PROJECT_SOURCE_DIR}/include")
-target_link_libraries(agent-common PUBLIC PkgConfig::JSONC)
+target_link_libraries(agent-common PUBLIC PkgConfig::JSONC PRIVATE http-parser)
 target_compile_options(agent-common PRIVATE -Wall -Wextra -Wpedantic)
 
 set(RAGENT_SERVER_SOURCES
@@ -36,6 +38,7 @@ add_executable(agent
     src/client/options.c
     src/client/transport.c
     src/client/session.c
+    src/client/whitelist.c
     src/client/status.c
     src/client/ui.c)
 target_link_libraries(agent PRIVATE PkgConfig::READLINE)
@@ -54,7 +57,7 @@ add_library(shell-parser STATIC
 target_include_directories(shell-parser PUBLIC third_party/tree-sitter/lib/include
     PRIVATE third_party/tree-sitter/lib/src third_party/tree-sitter-bash/src)
 target_compile_definitions(shell-parser PRIVATE _DEFAULT_SOURCE)
-add_library(command-policy src/executor/policy.c)
+add_library(command-policy src/executor/policy.c src/executor/whitelist.c)
 target_include_directories(command-policy PUBLIC include)
 target_link_libraries(command-policy PUBLIC shell-parser agent-common)
 target_compile_options(command-policy PRIVATE -Wall -Wextra -Wpedantic)
@@ -89,6 +92,12 @@ target_compile_options(ragent-policy PRIVATE -Wall -Wextra -Wpedantic)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_library(whitelist-home-fixture SHARED tests/whitelist/home_fixture.c)
+    set_target_properties(whitelist-home-fixture PROPERTIES PREFIX "")
+    add_executable(whitelist-test tests/whitelist/whitelist_test.c)
+    target_link_libraries(whitelist-test PRIVATE command-policy)
+    target_compile_options(whitelist-test PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+    add_test(NAME observer-whitelist-unit COMMAND whitelist-test)
     add_executable(container-fixture tests/executor/container_fixture.c)
     target_link_libraries(container-fixture PRIVATE command-container)
     target_compile_options(container-fixture PRIVATE -Wall -Wextra -Wpedantic)
@@ -115,7 +124,7 @@ if(BUILD_TESTING)
         ${PROJECT_SOURCE_DIR}/tests/executor/observe_test.py $<TARGET_FILE:ragent-observe>)
     set_tests_properties(observe-integration PROPERTIES TIMEOUT 30)
     add_executable(socket-probe tools/socket_probe.c)
-    target_link_libraries(socket-probe PRIVATE Threads::Threads PkgConfig::JSONC)
+    target_link_libraries(socket-probe PRIVATE Threads::Threads PkgConfig::JSONC http-parser)
     target_compile_options(socket-probe PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME native-probe-unit COMMAND ${Python3_EXECUTABLE}
         ${PROJECT_SOURCE_DIR}/tests/benchmark/native_probe_test.py $<TARGET_FILE:socket-probe>)
@@ -137,7 +146,9 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 60)
     add_test(NAME rag-unit
         COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/rag -v)
-    set_tests_properties(rag-unit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 30)
+    # 文档用例包含独立PDF解析进程，不能沿用纯手册单元测试的30秒总时限。
+    set_tests_properties(rag-unit PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 180)
     add_test(NAME concurrency-integration
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/concurrency_test.py
                 $<TARGET_FILE:agent-server-test> $<TARGET_FILE:agent>)
@@ -145,7 +156,7 @@ if(BUILD_TESTING)
     add_test(NAME network-integration
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/network_test.py
                 $<TARGET_FILE:agent-server> $<TARGET_FILE:agent>)
-    set_tests_properties(network-integration PROPERTIES TIMEOUT 90)
+    set_tests_properties(network-integration PROPERTIES TIMEOUT 180)
 
     add_executable(terminal-test tests/client/terminal_test.c)
     target_link_libraries(terminal-test PRIVATE agent-terminal)
@@ -171,7 +182,7 @@ if(BUILD_TESTING)
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 180 RUN_SERIAL TRUE)
         add_test(NAME agent-unit COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/agent -v)
         set_tests_properties(agent-unit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-            ENVIRONMENT "RAGENT_SERVER=$<TARGET_FILE:agent-server>"
+            ENVIRONMENT "RAGENT_SERVER=$<TARGET_FILE:agent-server>;RAGENT_WHITELIST_HOME_FIXTURE=$<TARGET_FILE:whitelist-home-fixture>"
             TIMEOUT 360
             RUN_SERIAL TRUE)
     else()

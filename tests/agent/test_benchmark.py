@@ -10,13 +10,22 @@ import unittest
 from unittest.mock import Mock, patch, call
 from types import SimpleNamespace
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from ragent.errors import ModelError
 from ragent.model import DeepSeekModel
 from tools.benchmark_agent import Budget, percentile, measured_retriever, stage_summary
 
 
 class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_controlled_load_uses_user_query_after_system_instructions(self):
+        from tools.controlled_scale import ControlledModel
+
+        model = ControlledModel(1, 0)
+        query = "如何列出隐藏文件？"
+        messages = [SystemMessage(content="系统指令" * 2000), HumanMessage(content=query)]
+        response = await model.ainvoke(messages, ["search_linux_manual"])
+        self.assertEqual(response.tool_calls[0]["args"], {"query": query})
+
     async def test_initial_credits_are_persisted_and_share_the_phase_limit(self):
         from tools.benchmark_workers import Coordinator, RemoteBudget
 
@@ -245,20 +254,22 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
 
 class SocketProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_fragmented_response_and_invalid_frames(self):
-        from tools.performance_common import HEADER, connect_socket, socket_exchange
+        from tools.performance_common import connect_socket, socket_exchange
+        from tools.http_protocol import frame, receive_async
 
         for response_id, payload in ((1, b"{}"), (2, b"{}"), (1, b"[]")):
             with self.subTest(response_id=response_id, payload=payload):
 
-                async def peer(reader, writer):
+                async def peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                     try:
-                        header = HEADER.unpack(await reader.readexactly(20))
-                        await reader.readexactly(header[3])
-                        response = HEADER.pack(0x52414754, 2, 201, len(payload), response_id)
+                        await receive_async(reader)
+                        response = frame(201, response_id, b"{}")
+                        if payload == b"[]":
+                            response = response.replace(b'"kind":"health"', b'"kind":"broken"')
                         writer.write(response[:7])
                         await writer.drain()
                         await asyncio.sleep(0.01)
-                        writer.write(response[7:] + payload)
+                        writer.write(response[7:])
                         await writer.drain()
                     finally:
                         writer.close()
@@ -280,9 +291,9 @@ class SocketProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_eof_before_complete_frame(self):
         from tools.performance_common import connect_socket, socket_exchange
 
-        async def peer(reader, writer):
-            await reader.readexactly(22)
-            writer.write(b"RAG")
+        async def peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTT")
             await writer.drain()
             writer.close()
             await writer.wait_closed()

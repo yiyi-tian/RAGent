@@ -1,5 +1,6 @@
 """隔离故障恢复与持续运行验收；模型及Embedding受控，不产生云端用量。"""
 
+from tools.http_protocol import frame, receive_async
 import argparse
 import asyncio
 from collections import Counter, deque
@@ -22,7 +23,7 @@ from ragent.__main__ import create_app
 from ragent.retrieval import ManualRetriever
 from tools.controlled_scale import ControlledModel
 from tools.diagnose_retrieval import cached_queries
-from tools.performance_common import HEADER, percentile
+from tools.performance_common import percentile
 
 
 def save(path, value):
@@ -236,15 +237,14 @@ async def exchange(port, identity, query, mode):
         async with asyncio.timeout(130):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             body = json.dumps({"query": query}).encode()
-            writer.write(HEADER.pack(0x52414754, 2, mode, len(body), identity) + body)
+            writer.write(frame(mode, identity, body))
             await writer.drain()
-            header = HEADER.unpack(await reader.readexactly(20))
-            if header[:2] != (0x52414754, 2) or header[4] != identity or header[3] > 1048576:
-                raise ValueError("响应帧头非法")
-            response = json.loads(await reader.readexactly(header[3]))
-            if header[2] == 101:
+            kind, returned, response = await receive_async(reader)
+            if returned != identity:
+                raise ValueError("HTTP响应ID非法")
+            if kind == 101:
                 code = response["code"]
-            elif header[2] == 100:
+            elif kind == 100:
                 code = "OK"
                 if mode != 1 and not response.get("sources"):
                     code = "NO_EVIDENCE"

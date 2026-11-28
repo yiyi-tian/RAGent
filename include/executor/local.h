@@ -14,8 +14,13 @@ typedef bool (*LocalQuestion)(void *context, json_object *policy);
 /* 仅本地回调，result借用且只在回调期间有效；调用者需要保留输出时须复制。 */
 typedef void (*LocalCommandOutput)(void *context, const CommandResult *result);
 
+/* 白名单管理始终本地确认，不受普通命令的免确认设置影响。 */
+bool local_confirm_change(LocalInputWait input_wait, void *context,
+    const volatile sig_atomic_t *cancelled);
+
 /* 工作区目录借用；工具及socket路径来自本机配置。返回对象由调用者释放。
- * require_confirmation来自本地会话，默认true；确认仅从本地TTY读取，拒绝取消整个任务。
+ * require_confirmation来自本地会话，默认true；只读观察免确认，其他命令按该值确认。
+ * 确认仅从本地TTY读取，拒绝取消整个任务。
  * checking仅区分确认界面中的查证操作，不改变权限策略。
  */
 json_object *local_command(const char *command, int workspace, const char *cwd, bool checking,

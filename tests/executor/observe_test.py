@@ -41,6 +41,77 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(int(result.stdout), expected)
 
+    def test_metadata_and_single_file_reads_do_not_scan_unrelated_subtrees(self):
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir()
+        unrelated.chmod(0)
+        try:
+            for command in (
+                "pwd",
+                "ls -la",
+                "find . -maxdepth 1 -mindepth 1 -type d | wc -l",
+                "cat sample",
+            ):
+                with self.subTest(command=command):
+                    result = self.run_command(command)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            unrelated.chmod(0o700)
+
+    def test_content_globs_and_nested_cwd_keep_working(self):
+        directory = self.root / "notes"
+        directory.mkdir()
+        (directory / "one.txt").write_text("one\n")
+        (directory / "two.txt").write_text("two\n")
+        result = self.run_command("cat notes/*.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "one\ntwo\n")
+        result = subprocess.run(
+            [EXECUTOR],
+            input=json.dumps(
+                {"command": "cat one.txt", "workspace": str(self.root), "cwd": "notes"}
+            ),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "one\n")
+
+    def test_content_symlink_resolves_inside_workspace_and_checks_sensitive_target(self):
+        (self.root / "normal-link").symlink_to("sample")
+        result = self.run_command("cat normal-link")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("first", result.stdout)
+        (self.root / "secret-link").symlink_to(".env")
+        (self.root / "hard-link").hardlink_to(self.root / ".env")
+        for name in ("secret-link", "hard-link"):
+            result = self.run_command(f"cat {name}")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("SECRET-SENTINEL", result.stdout)
+
+    def test_wc_nul_file_list_can_read_its_named_inputs(self):
+        (self.root / "inputs").write_bytes(b"sample\0")
+        result = self.run_command("wc -l --files0-from=inputs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 sample", result.stdout)
+
+    def test_leading_dash_filename_and_compact_grep_pattern_file(self):
+        (self.root / "-note").write_text("note\n")
+        result = self.run_command("cat -- -note")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "note\n")
+        (self.root / "patterns").write_text("second\n")
+        result = self.run_command("grep -fpatterns sample")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "second\n")
+
+    def test_recursive_grep_can_omit_directory_operand(self):
+        result = self.run_command("grep -rn second")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("sample:2:second", result.stdout)
+        self.assertNotIn("SECRET-SENTINEL", result.stdout)
+
     def test_glob_and_quoted_literal_are_distinct(self):
         (self.root / "one.txt").write_text("one")
         (self.root / "two.txt").write_text("two")

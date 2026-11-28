@@ -82,7 +82,7 @@ if [[ $1 == search ]]; then
 fi
 """,
         )
-        service = """#!/usr/bin/python3
+        service = r"""#!/usr/bin/python3
 import json
 import socket
 import sys
@@ -97,7 +97,9 @@ with socket.socket() as listener:
     listener.listen()
     while True:
         connection, _ = listener.accept()
-        connection.close()
+        with connection:
+            connection.recv(16384)
+            connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
 """
         self.program(".venv/bin/ragent-server", service)
         self.program("build/agent-server", service)
@@ -167,7 +169,7 @@ Path("restore.calls").write_text("restore")
                 stderr=output,
             )
             try:
-                for _ in range(200):
+                for _ in range(400):
                     text = os.pread(output.fileno(), 65536, 0).decode()
                     if "服务已就绪" in text:
                         break

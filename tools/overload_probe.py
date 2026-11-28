@@ -1,11 +1,12 @@
 """独立进程运行过载客户端，避免检索计算占用客户端事件循环。"""
 
+from tools.http_protocol import frame, receive_async
 import asyncio
 import json
 import sys
 import time
 
-from tools.performance_common import HEADER, connect_socket, percentile, socket_exchange
+from tools.performance_common import connect_socket, percentile, socket_exchange
 
 
 async def probe(settings):
@@ -39,17 +40,12 @@ async def probe(settings):
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                 connected = time.monotonic()
                 body = json.dumps({"query": settings["query"]}).encode()
-                writer.write(HEADER.pack(0x52414754, 2, 2, len(body), identity) + body)
+                writer.write(frame(2, identity, body))
                 await writer.drain()
                 sent = time.monotonic()
-                header = HEADER.unpack(await reader.readexactly(20))
-                if (
-                    header[:3] != (0x52414754, 2, 101)
-                    or header[3] > 1048576
-                    or header[4] != identity
-                ):
-                    raise ValueError("过载探测收到非法响应")
-                payload = json.loads(await reader.readexactly(header[3]))
+                kind, returned, payload = await receive_async(reader)
+                if kind != 101 or returned != identity:
+                    raise ValueError("过载探测收到非法HTTP响应")
             rows.append(
                 {
                     "code": payload["code"],
@@ -83,14 +79,11 @@ async def probe(settings):
         started = time.monotonic()
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
-            writer.write(HEADER.pack(0x52414754, 2, 200, 2, 999999) + b"{}")
+            writer.write(frame(200, 999999, b"{}"))
             await writer.drain()
-            raw = await asyncio.wait_for(reader.readexactly(20), 3)
-            header = HEADER.unpack(raw)
-            if header != (0x52414754, 2, 201, 2, 999999):
-                raise ValueError("PING响应头错误")
-            if await reader.readexactly(2) != b"{}":
-                raise ValueError("PONG载荷错误")
+            kind, returned, payload = await asyncio.wait_for(receive_async(reader), 3)
+            if (kind, returned) != (201, 999999):
+                raise ValueError("HTTP健康响应错误")
             ping_seconds = time.monotonic() - started
         finally:
             writer.close()

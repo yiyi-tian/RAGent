@@ -21,6 +21,22 @@ def match(source, score=0.9):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_joint_metrics_use_bank_ranks_not_combined_positions(self):
+        manual = [match(f"man-{index}") for index in range(5)]
+        documents = [dict(match(f"doc-{index}"), document_type="markdown") for index in range(4)]
+        documents.append(dict(match("guide.pdf，第2页"), document_type="pdf"))
+        case = {
+            "id": "pdf",
+            "query": "question",
+            "source_type": "pdf",
+            "expected_sources": ["guide.pdf，第2页"],
+        }
+        report = evaluate({"cases": [case]}, lambda query, limit: manual + documents)
+        self.assertEqual(report["cases"][0]["first_source_rank"], 5)
+        self.assertEqual(report["groups"]["pdf"]["source_hit_at_5"], 1)
+        self.assertEqual(report["summary"]["joint_evidence_hit"], 1)
+        self.assertEqual(report["summary"]["source_top1"], 0)
+
     def test_source_metrics_and_failure_are_not_hidden(self):
         cases = [
             {"id": "a", "query": "a", "expected_sources": ["a(1)"]},

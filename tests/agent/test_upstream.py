@@ -59,7 +59,7 @@ class UpstreamTests(unittest.TestCase):
 
     def check_response(self, upstream_port, expected):
         from test_http import available_port
-        import struct
+        from tools.http_protocol import frame, receive
 
         port = available_port()
         with tempfile.NamedTemporaryFile(mode="w+") as config, tempfile.TemporaryFile() as log:
@@ -89,12 +89,12 @@ class UpstreamTests(unittest.TestCase):
                     self.fail("C 服务启动超时")
                 with connection, connection.makefile("rb") as stream:
                     body = b'{"query":"test"}'
-                    connection.sendall(struct.pack(">IHHIQ", 0x52414754, 2, 1, len(body), 1) + body)
-                    connection.sendall(struct.pack(">IHHIQ", 0x52414754, 2, 200, 2, 2) + b"{}")
+                    connection.sendall(frame(1, 1, body))
+                    connection.sendall(frame(200, 2, b"{}"))
                     responses = {}
                     for _ in range(2):
-                        _, _, kind, size, request_id = struct.unpack(">IHHIQ", stream.read(20))
-                        responses[request_id] = (kind, json.loads(stream.read(size)))
+                        kind, request_id, response = receive(stream)
+                        responses[request_id] = (kind, response)
                     self.assertEqual(responses[1][1]["code"], expected)
                     self.assertEqual(responses[2], (201, {}))
             finally:

@@ -81,6 +81,7 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["status"], "incomplete")
         self.assertEqual(len(model.messages), 1)
         self.assertIn("超时", final["text"])
+        self.assertIn("可能已有部分修改", final["text"])
 
     async def test_readonly_timeout_also_stops_automatic_actions(self):
         model = PlanModel([command("find .")])
@@ -101,6 +102,29 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(final["status"], "incomplete")
         self.assertEqual(len(model.messages), 1)
+        self.assertIn("未修改工作区", final["text"])
+        self.assertNotIn("部分变更", final["text"])
+
+    async def test_readonly_timeout_preserves_prior_confirmed_changes_in_message(self):
+        model = PlanModel([command("find .")])
+        proposal = await advance_task(self.task(), model)
+        state = proposal["state"]
+        state["writes_completed"] = True
+        final = await advance_task(
+            state,
+            model,
+            results=[
+                {
+                    "id": "step",
+                    "status": "failed",
+                    "effect": "none",
+                    "execution": "interrupted",
+                    "text": "",
+                    "code": "COMMAND_TIMEOUT",
+                }
+            ],
+        )
+        self.assertIn("完成的修改保留", final["text"])
 
     async def test_revision_creates_separate_state(self):
         initial = await advance_task(self.task(), PlanModel([command("touch original")]))

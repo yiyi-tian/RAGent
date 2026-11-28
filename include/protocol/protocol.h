@@ -6,10 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RAGENT_HEADER_SIZE 20U
+#define RAGENT_MAX_HEADER_SIZE 16384U
 #define RAGENT_MAX_BODY_SIZE (1024U * 1024U)
-#define RAGENT_PROTOCOL_VERSION 2U
-#define RAGENT_MAGIC 0x52414754U
 
 typedef enum {
     MESSAGE_CHAT_REQUEST = 1,
@@ -27,6 +25,7 @@ typedef enum {
     MESSAGE_SESSION_READY = 103,
     MESSAGE_TASK_STATUS = 104,
     MESSAGE_QUESTION_RESPONSE = 105,
+    MESSAGE_WHITELIST_PROPOSAL = 106,
     MESSAGE_PING = 200,
     MESSAGE_PONG = 201
 } MessageType;
@@ -36,19 +35,23 @@ typedef struct {
     uint64_t request_id;
     unsigned char *body;
     size_t body_length;
+    unsigned http_status;
+    bool http_close;
 } Frame;
 
 typedef struct {
     unsigned char *data;
     size_t length;
     size_t capacity;
+    unsigned http_status;
+    size_t header_length;
 } FrameDecoder;
 
 void frame_decoder_init(FrameDecoder *decoder);
 void frame_decoder_destroy(FrameDecoder *decoder);
 bool frame_decoder_empty(const FrameDecoder *decoder);
 int frame_decoder_append(FrameDecoder *decoder, const void *data, size_t length);
-/* 返回1表示得到完整帧，0表示数据不足，-1表示帧头非法。调用方释放frame.body。 */
+/* 返回1表示得到完整HTTP消息，0表示数据不足，-1表示非法。调用方释放frame.body。 */
 int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error_message);
 int frame_encode(const Frame *frame, unsigned char **encoded, size_t *encoded_length);
 void frame_destroy(Frame *frame);

@@ -219,10 +219,17 @@ wait_for_service() {
             return 1
         fi
         if .venv/bin/python - "$port" <<'PY' >/dev/null 2>&1
-import socket
+import http.client
 import sys
-with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=.2):
-    pass
+connection = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=.5)
+try:
+    connection.request('GET', '/health')
+    response = connection.getresponse()
+    if response.status != 200:
+        raise SystemExit(1)
+    response.read()
+finally:
+    connection.close()
 PY
         then
             return 0

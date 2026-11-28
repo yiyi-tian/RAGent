@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ragent-python"
-version = "0.1.0"
+version = "0.2.0"
 description = "RAGent 在线 Agent、Linux 手册检索与评测工具"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,8 @@ dependencies = [
     "openai[aiohttp]>=3.45,<4",
     "langchain-core>=1,<2",
     "langchain-openai>=1,<2",
+    "pypdf>=7,<8",
+    "markdown-it-py>=4,<5",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +30,7 @@ dev = [
 ragent-server = "ragent.__main__:main"
 ragent-manual = "rag.__main__:main"
 ragent-knowledge = "rag.snapshot:main"
+ragent-documents = "rag.document_cli:main"
 ragent-evaluate = "tools.evaluate_rag:main"
 ragent-evaluate-evidence = "tools.evaluate_evidence:main"
 

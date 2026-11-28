@@ -3,6 +3,7 @@
 #include "client/transport.h"
 #include "client/ui.h"
 #include "client/status.h"
+#include "client/whitelist.h"
 #include "executor/local.h"
 #include "executor/policy.h"
 #include <errno.h>
@@ -21,6 +22,7 @@ struct Client {
     bool cleanup_failed;
     bool approval_required;
     bool questions_supported;
+    bool whitelist_supported;
     CommandDetail *question_parents[4];
     unsigned question_depth;
     char consumed[16][33];
@@ -329,8 +331,9 @@ static bool ask_question(void *context, json_object *policy)
         if (replacement != NULL) {
             json_object_put(replacement);
         }
-        if (replacing && (response.type == MESSAGE_COMMAND_PROPOSAL ||
-                response.type == MESSAGE_RESPONSE)) {
+        if (replacing && (response.type == MESSAGE_COMMAND_PROPOSAL
+                || response.type == MESSAGE_WHITELIST_PROPOSAL
+                || response.type == MESSAGE_RESPONSE)) {
             client->replacement = response;
             memset(&response, 0, sizeof(response));
             client->replacing = true;
@@ -401,9 +404,71 @@ static bool original_command_pending(const Client *client, const char *command, 
     return false;
 }
 
+static int execute_whitelist_proposal(Client *client, const Frame *response)
+{
+    client_status_record(&client->status, response);
+    json_object *body = json_parse_object(response->body, response->body_length);
+    json_object *token = json_object_object_get(body, "continuation");
+    json_object *proposal = json_object_object_get(body, "management");
+    json_object *id = json_object_is_type(proposal, json_type_object)
+        ? json_object_object_get(proposal, "id") : NULL;
+    json_object *request = json_object_is_type(proposal, json_type_object)
+        ? json_object_object_get(proposal, "request") : NULL;
+    bool valid = client->local_policy && client->whitelist_supported
+        && client->question_depth == 0 && client->consumed_count < 16
+        && json_object_is_type(token, json_type_string)
+        && json_object_get_string_len(token) == 32
+        && strspn(json_object_get_string(token), "0123456789abcdef") == 32
+        && json_object_is_type(id, json_type_string)
+        && json_object_get_string_len(id) > 0 && json_object_get_string_len(id) <= 128
+        && strlen(json_object_get_string(id)) == (size_t)json_object_get_string_len(id)
+        && json_object_is_type(request, json_type_object);
+    for (unsigned index = 0; valid && index < client->consumed_count; ++index) {
+        valid = strcmp(client->consumed[index], json_object_get_string(token)) != 0;
+    }
+    if (!valid) {
+        json_object_put(body);
+        return -1;
+    }
+    strcpy(client->consumed[client->consumed_count++], json_object_get_string(token));
+    LocalTask task = {
+        .client = client,
+        .id = response->request_id,
+        .token = json_object_get_string(token),
+        .live = true,
+    };
+    client_ui_clear_wait(client->ui);
+    json_object *outcome = client_whitelist_manage(request, client->ui, task_alive, &task, false);
+    json_object_object_add(outcome, "id", json_object_get(id));
+    json_object *code = json_object_object_get(outcome, "code");
+    if (code != NULL && strcmp(json_object_get_string(code), "CONFIRMATION_REQUIRED") == 0) {
+        client->approval_required = true;
+    }
+    const char *status = json_object_get_string(json_object_object_get(outcome, "status"));
+    bool cancelled = strcmp(status, "cancelled") == 0;
+    json_object *results = json_object_new_array();
+    json_object_array_add(results, outcome);
+    json_object *submission = json_object_new_object();
+    json_object_object_add(submission, "continuation", json_object_get(token));
+    json_object_object_add(submission, "results", results);
+    int result = task.live ? client_transport_send_json(&client->transport,
+        cancelled ? MESSAGE_TASK_CANCEL : MESSAGE_COMMAND_RESULT,
+        response->request_id, submission) : -1;
+    json_object_put(submission);
+    json_object_put(body);
+    return result;
+}
+
 static int execute_proposals(void *context, const Frame *response)
 {
     Client *client = context;
+    if (response->type == MESSAGE_WHITELIST_PROPOSAL) {
+        return execute_whitelist_proposal(client, response);
+    }
+    if (client->transport.whitelist_only) {
+        fputs("白名单管理任务不允许执行Shell命令。\n", stderr);
+        return -1;
+    }
     client_status_record(&client->status, response);
     json_object *body = json_parse_object(response->body, response->body_length);
     json_object *commands = body == NULL ? NULL : json_object_object_get(body, "commands");
@@ -568,6 +633,7 @@ static int register_workspace(Client *client)
     name = name == NULL ? client->workspace_name : name + 1;
     json_object_object_add(body, "name", json_object_new_string(name));
     json_object_object_add(body, "revisions", json_object_new_boolean(true));
+    json_object_object_add(body, "whitelist_management", json_object_new_boolean(true));
     uint64_t id = client->transport.next_request_id++;
     int sent = client_transport_send_json(&client->transport, MESSAGE_SESSION_OPEN, id, body);
     json_object_put(body);
@@ -586,6 +652,8 @@ static int register_workspace(Client *client)
             json_object_object_get(capabilities, "questions");
         client->questions_supported = json_object_is_type(questions, json_type_boolean) &&
             json_object_get_boolean(questions);
+        client->whitelist_supported = json_object_get_boolean(
+            json_object_object_get(capabilities, "whitelist_management"));
         if (capabilities != NULL) {
             json_object_put(capabilities);
         }
@@ -774,6 +842,53 @@ int client_interactive_request(Client *client, const ClientOptions *options,
     client_destroy(client);
     *client = replacement;
     return 0;
+}
+
+int client_whitelist_command(Client *client, const ClientOptions *options,
+    const char *argument, size_t length)
+{
+    if (length == 4 && memcmp(argument, "help", 4) == 0) {
+        puts("/whitelist：查看宿主机观察白名单\n"
+             "/whitelist add/remove 命令名...：加入或移除\n"
+             "/whitelist reset：恢复默认11项；/whitelist check：检查配置\n"
+             "也可输入 /whitelist 禁用git，或在AGENT/CMD对话中提出管理需求。\n"
+             "移除后命令转入容器；所有配置变更均需单独确认。");
+        return 0;
+    }
+    bool recognized;
+    json_object *request = client_whitelist_parse(argument, length, &recognized);
+    if (recognized) {
+        if (request == NULL) {
+            puts("白名单指令参数非法，使用/whitelist help查看用法。");
+            return 0;
+        }
+        json_object *outcome = client_whitelist_manage(request, client->ui, NULL, NULL, true);
+        const char *status = json_object_get_string(json_object_object_get(outcome, "status"));
+        const char *action = json_object_get_string(json_object_object_get(request, "action"));
+        if (strcmp(status, "success") != 0 && strcmp(action, "show") != 0) {
+            puts(json_object_get_string(json_object_object_get(outcome, "text")));
+        }
+        json_object_put(outcome);
+        json_object_put(request);
+        if (*client->ui->interrupted) {
+            *client->ui->interrupted = 0;
+            clearerr(stdin);
+        }
+        return 0;
+    }
+    if (!client->local_policy || !client->whitelist_supported) {
+        puts("当前连接不支持自然语言白名单管理；可使用/whitelist add/remove/reset。");
+        return 0;
+    }
+    char *query = strndup(argument, length);
+    if (query == NULL) {
+        return -1;
+    }
+    client->transport.whitelist_only = true;
+    int result = client_interactive_request(client, options, MESSAGE_CMD_REQUEST, query);
+    client->transport.whitelist_only = false;
+    free(query);
+    return result;
 }
 
 bool client_toggle_permissions(Client *client)

@@ -1,9 +1,9 @@
-"""独立启动服务验证真实 TCP 到 HTTP 链路。"""
+"""独立启动服务验证客户端HTTP与Python Agent链路。"""
 
 import json
 import os
 import socket
-import struct
+from tools.http_protocol import frame, receive
 import subprocess
 import sys
 import time
@@ -66,12 +66,10 @@ class Integration(unittest.TestCase):
 
                 def exchange(kind, identity, value):
                     body = json.dumps(value).encode()
-                    connection.sendall(
-                        struct.pack(">IHHIQ", 0x52414754, 2, kind, len(body), identity) + body
-                    )
-                    _, _, returned, size, request_id = struct.unpack(">IHHIQ", stream.read(20))
+                    connection.sendall(frame(kind, identity, body))
+                    returned, request_id, response = receive(stream)
                     self.assertEqual(request_id, identity)
-                    return returned, json.loads(stream.read(size))
+                    return returned, response
 
                 kind, _ = exchange(7, 1, {"name": "fixture"})
                 self.assertEqual(kind, 103)

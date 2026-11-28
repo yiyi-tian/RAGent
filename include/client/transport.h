@@ -13,6 +13,7 @@ typedef int (*ClientProposal)(void *context, const Frame *frame);
 typedef struct {
     int socket_fd;
     unsigned timeout_ms;
+    bool whitelist_only;
     uint64_t next_request_id;
     FrameDecoder decoder;
     Frame deferred;

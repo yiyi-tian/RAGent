@@ -318,11 +318,12 @@ static void print_help(void)
     puts("指令          说明\n"
          "/agent        Agent 自动选择可用工具\n"
          "/chat         模型对话，可自主联网，不操作工作区\n"
-         "/rag          检索 Linux 手册后回答，并显示来源\n"
+         "/rag          检索 Linux 知识库后回答，并显示来源\n"
          "/cmd          调用操作工具并解释结果\n"
          "/back         返回 Agent 模式\n"
          "/details      查看本次会话的本地执行记录\n"
          "/permissions  切换执行权限：逐项确认 / 自动执行\n"
+         "/whitelist    管理宿主机观察白名单，可接自然语言\n"
          "/status       查看会话、模型用量和执行权限\n"
          "/clear        清屏\n"
          "/help         显示帮助\n"
@@ -336,7 +337,8 @@ static void print_help(void)
          "直接输入问题使用当前模式；默认Agent模式自动选择工具。\n"
          "工作区是启动客户端时所在的目录；更换工作区需退出后在新目录启动。\n"
          "命令确认：y/yes/是执行，n/no/否或空行取消；输入?可先追问。\n"
-         "默认逐项确认；/permissions切换执行权限，仅本次会话有效，重新启动后恢复默认。\n"
+         "通过策略校验的只读命令直接执行，其余命令默认逐项确认。\n"
+         "/permissions切换其余命令的确认方式，仅本次会话有效；白名单变更始终确认。\n"
          "工具中间输出默认隐藏；/details列摘要，/details 编号查看完整命令和输出。\n"
          "每页10条，默认最近一页；/details --page 页码翻页，--last查看最近一条。");
 }
@@ -488,6 +490,14 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
             display_details(client, argument, argument_length);
             continue;
         }
+        if (command_length == strlen("/whitelist")
+            && memcmp(line + command_start, "/whitelist", command_length) == 0) {
+            if (client_whitelist_command(client, options, argument, argument_length) < 0) {
+                free(line);
+                return -1;
+            }
+            continue;
+        }
         if (argument_length > 0) {
             puts("此命令不接受参数。");
             continue;
@@ -503,7 +513,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         } else if (command_length == strlen("/permissions") &&
                    memcmp(line + command_start, "/permissions", command_length) == 0) {
             bool required = client_toggle_permissions(client);
-            puts(required ? "当前执行权限：逐项确认（本次会话有效）" :
+            puts(required ? "当前执行权限：逐项确认（本次会话有效）；只读直接执行，其余命令确认" :
                 "当前执行权限：自动执行（本次会话有效）");
         } else if ((command_length == strlen("/help") &&
                     memcmp(line + command_start, "/help", command_length) == 0) ||

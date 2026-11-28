@@ -233,6 +233,9 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
             json_object_object_add(body, "history", json_object_get(history));
         }
     }
+    if (transport->whitelist_only) {
+        json_object_object_add(body, "intent", json_object_new_string("whitelist_management"));
+    }
     const char *json = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
     Frame request = {
         .type = type,
@@ -244,7 +247,7 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
     size_t encoded_length = 0;
     if (frame_encode(&request, &encoded, &encoded_length) != 0) {
         json_object_put(body);
-        fprintf(stderr, "无法编码请求帧\n");
+        fprintf(stderr, "无法编码HTTP请求\n");
         return -1;
     }
     int64_t deadline = deadline_after(transport->timeout_ms);
@@ -290,18 +293,19 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
         if (decoded < 0) {
             transport->progress(transport->progress_context, NULL);
             fprintf(
-                stderr, "服务端响应帧非法: %s\n", decode_error == NULL ? "未知错误" : decode_error);
+                stderr, "服务端HTTP响应非法: %s\n", decode_error == NULL ? "未知错误" : decode_error);
             return -1;
         }
         if (decoded > 0) {
             if (response.request_id != request.request_id ||
                 !frame_decoder_empty(&transport->decoder)) {
                 frame_destroy(&response);
-                fprintf(stderr, "服务端响应ID或帧数量错误\n");
+                fprintf(stderr, "服务端响应ID或HTTP消息数量错误\n");
                 return -1;
             }
             transport->progress(transport->progress_context, NULL);
-            if (response.type == MESSAGE_COMMAND_PROPOSAL) {
+            if (response.type == MESSAGE_COMMAND_PROPOSAL
+                || response.type == MESSAGE_WHITELIST_PROPOSAL) {
                 if (++proposal_rounds > 16 || proposal(context, &response) != 0) {
                     frame_destroy(&response);
                     return -1;

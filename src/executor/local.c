@@ -4,6 +4,7 @@
 #include "executor/command.h"
 #include "executor/container.h"
 #include "executor/policy.h"
+#include "executor/whitelist.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -35,6 +36,7 @@ typedef struct {
     const char *command;
     json_object *policy;
     bool checking;
+    bool management;
     LocalQuestion question;
     LocalInputWait input_wait;
     void *context;
@@ -126,8 +128,13 @@ static int confirmation_input(const CommandApproval *approval, char *line, size_
 static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t *cancelled)
 {
     while (!*cancelled) {
-        fputs(approval->question == NULL ? "是否执行？[y/N]（输入后按回车） " :
-            "是否执行？[y/N/? 追问]（输入后按回车） ", stderr);
+        const char *prompt = "是否执行？[y/N]（输入后按回车） ";
+        if (approval->management) {
+            prompt = "是否修改白名单？[y/N]（输入后按回车） ";
+        } else if (approval->question != NULL) {
+            prompt = "是否执行？[y/N/? 追问]（输入后按回车） ";
+        }
+        fputs(prompt, stderr);
         if (fflush(stderr) != 0) {
             return false;
         }
@@ -174,6 +181,21 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
             "请输入y/yes/是、n/no/否或?追问。\n", stderr);
     }
     return false;
+}
+
+bool local_confirm_change(LocalInputWait input_wait, void *context,
+    const volatile sig_atomic_t *cancelled)
+{
+    if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+        return false;
+    }
+    CommandApproval approval = {
+        .management = true,
+        .input_wait = input_wait,
+        .context = context,
+        .deadline = command_now_ms() + 900000,
+    };
+    return confirm(&approval, cancelled);
 }
 
 static int execution_slot(
@@ -246,6 +268,8 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         return result("failed", "无法固定本地工作目录，未执行", "none");
     }
     resolved[length] = '\0';
+    observer_whitelist_reload();
+    ObserverWhitelist whitelist = *observer_whitelist_current();
     json_object *policy = command_policy(command);
     json_object *denial = json_object_object_get(policy, "denial_reason");
     if (denial != NULL || *cancelled) {
@@ -259,8 +283,9 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         return result("cancelled", "任务已过期或连接失效，未执行", "none");
     }
     int level = json_object_get_int(json_object_object_get(policy, "level"));
+    bool needs_confirmation = require_confirmation && level != 1;
     char image[72];
-    if (require_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
+    if (needs_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
         json_object_put(policy);
         json_object *value = result("cancelled", "需要交互确认，命令未执行", "none");
         json_object_object_add(value, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
@@ -283,7 +308,7 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         input_wait(context, true);
     }
     bool approved = show_command(&approval);
-    if (approved && require_confirmation) {
+    if (approved && needs_confirmation) {
         approved = confirm(&approval, cancelled);
     }
     if (input_wait != NULL) {
@@ -293,8 +318,15 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         json_object_put(policy);
         return result("cancelled", "已取消，本次命令未执行。", "none");
     }
+    observer_whitelist_reload();
+    const ObserverWhitelist *latest = observer_whitelist_current();
+    if (!latest->valid || latest->enabled != whitelist.enabled) {
+        json_object_put(policy);
+        return result("failed", "确认期间白名单已变化，请重新提出命令；未执行", "none");
+    }
     json_object_put(policy);
-    int64_t deadline = command_now_ms() + (level == 1 ? 10000 : 120000);
+    unsigned timeout_ms = level == 1 ? COMMAND_OBSERVE_TIMEOUT_MS : COMMAND_CONTAINER_TIMEOUT_MS;
+    int64_t deadline = command_now_ms() + timeout_ms;
     int slot = execution_slot(deadline, monitor, context, cancelled);
     if (slot < 0) {
         return result("failed", "本机执行槽已满、等待超时或任务取消，未执行", "none");
@@ -311,7 +343,8 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         const char *encoded = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
         char *arguments[] = { (char *)observer, "--workspace-fd", NULL };
         status = command_capture_monitored(observer, arguments, encoded, strlen(encoded), 65536,
-            command_time_left(deadline, 10000), workspace, monitor, context, cancelled, &captured);
+            command_time_left(deadline, timeout_ms), workspace, monitor, context, cancelled,
+            &captured);
         json_object_put(request);
     } else {
         ContainerResult outcome;

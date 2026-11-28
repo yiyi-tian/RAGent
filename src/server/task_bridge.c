@@ -77,9 +77,11 @@ static const char *text_field(json_object *value, const char *key)
     return strlen(text) == (size_t)json_object_get_string_len(field) ? text : NULL;
 }
 
-static int reject(uint64_t id, const char *message, Frame *reply)
+static int reject(uint64_t id, unsigned status, const char *message, Frame *reply)
 {
-    return frame_make_error(id, "INVALID_REQUEST", message, reply) == 0 ? 1 : -1;
+    int result = frame_make_error(id, "INVALID_REQUEST", message, reply);
+    reply->http_status = status;
+    return result == 0 ? 1 : -1;
 }
 
 int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
@@ -93,26 +95,36 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
     }
     json_object *body = json_parse_object(request->body, request->body_length);
     if (body == NULL) {
-        return reject(request->request_id, "任务消息必须为JSON对象", reply);
+        return reject(request->request_id, 400, "任务消息必须为JSON对象", reply);
     }
     if (request->type == MESSAGE_SESSION_OPEN) {
         const char *name = text_field(body, "name");
         json_object *revisions = json_object_object_get(body, "revisions");
         if (revisions != NULL && !json_object_is_type(revisions, json_type_boolean)) {
             json_object_put(body);
-            return reject(request->request_id, "任务修改能力格式非法", reply);
+            return reject(request->request_id, 400, "任务修改能力格式非法", reply);
+        }
+        json_object *whitelist = json_object_object_get(body, "whitelist_management");
+        if (whitelist != NULL && !json_object_is_type(whitelist, json_type_boolean)) {
+            json_object_put(body);
+            return reject(request->request_id, 400, "白名单管理能力格式非法", reply);
         }
         if (bridge->request_id != 0 || name == NULL || strlen(name) > 512) {
             json_object_put(body);
-            return reject(request->request_id, "工作区登记非法或有活动任务", reply);
+            return reject(request->request_id, 400, "工作区登记非法或有活动任务", reply);
         }
         if (bridge->workspace != NULL) {
             json_object_put(bridge->workspace);
         }
         bridge->revisions = json_object_get_boolean(revisions);
+        bridge->whitelist_management = json_object_get_boolean(whitelist);
         bridge->workspace = json_object_new_object();
         json_object_object_add(bridge->workspace, "name", json_object_new_string(name));
         json_object_object_add(bridge->workspace, "cwd", json_object_new_string("."));
+        if (bridge->whitelist_management) {
+            json_object_object_add(bridge->workspace, "whitelist_management",
+                json_object_new_boolean(true));
+        }
         reply->type = MESSAGE_SESSION_READY;
         reply->request_id = request->request_id;
         json_object *capabilities = json_object_new_object();
@@ -122,6 +134,8 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
         json_object_object_add(capabilities, "questions", json_object_new_boolean(true));
         json_object_object_add(capabilities, "revisions",
             json_object_new_boolean(bridge->revisions));
+        json_object_object_add(capabilities, "whitelist_management",
+            json_object_new_boolean(bridge->whitelist_management));
         int status = set_body(reply, capabilities);
         json_object_put(capabilities);
         json_object_put(body);
@@ -134,7 +148,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             json_object_put(body);
             json_object_put(next);
             return reject(
-                request->request_id, "请先登记本地工作区，且同连接只能有一个命令任务", reply);
+                request->request_id, 409, "请先登记本地工作区，且同连接只能有一个命令任务", reply);
         }
         Frame checked = { 0 };
         status = handle_fixed_request(request, &checked);
@@ -148,6 +162,17 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             return -1;
         }
         frame_destroy(&checked);
+        json_object *intent = json_object_object_get(body, "intent");
+        if (intent != NULL) {
+            const char *value = text_field(body, "intent");
+            if (!bridge->whitelist_management || value == NULL
+                || strcmp(value, "whitelist_management") != 0) {
+                json_object_put(body);
+                json_object_put(next);
+                return reject(request->request_id, 400, "不支持该管理请求", reply);
+            }
+            json_object_object_add(next, "intent", json_object_get(intent));
+        }
         bridge->request_id = request->request_id;
         bridge->mode = request->type;
         bridge->remaining_ms = 120000;
@@ -164,13 +189,13 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             || strcmp(token, bridge->continuation) != 0 || bridge->state == NULL) {
             json_object_put(body);
             json_object_put(next);
-            return reject(request->request_id, "续行已过期、已消费或不属于当前任务", reply);
+            return reject(request->request_id, 409, "续行已过期、已消费或不属于当前任务", reply);
         }
         if (bridge->cancelled && request->type != MESSAGE_TASK_CANCEL &&
             request->type != MESSAGE_TASK_HEARTBEAT) {
             json_object_put(body);
             json_object_put(next);
-            return reject(request->request_id, "任务已取消，不能继续追问或提交执行结果", reply);
+            return reject(request->request_id, 409, "任务已取消，不能继续追问或提交执行结果", reply);
         }
         if (request->type == MESSAGE_TASK_CANCEL) {
             bridge->cancelled = true;
@@ -204,7 +229,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
                 bridge->question_depth >= 4) {
                 json_object_put(body);
                 json_object_put(next);
-                return reject(request->request_id, "追问内容、目标或嵌套层数非法", reply);
+                return reject(request->request_id, 400, "追问内容、目标或嵌套层数非法", reply);
             }
             json_object *completed = json_object_object_get(body, "completed");
             if (completed != NULL) {
@@ -219,7 +244,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
                 if (!valid) {
                     json_object_put(body);
                     json_object_put(next);
-                    return reject(request->request_id, "已完成结果不是当前提案前缀", reply);
+                    return reject(request->request_id, 400, "已完成结果不是当前提案前缀", reply);
                 }
                 json_object_object_add(next, "completed", json_object_get(completed));
             }
@@ -234,7 +259,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
                     !json_object_is_type(risks, json_type_array)) {
                     json_object_put(body);
                     json_object_put(next);
-                    return reject(request->request_id, "追问风险说明格式非法", reply);
+                    return reject(request->request_id, 400, "追问风险说明格式非法", reply);
                 }
                 json_object_object_add(next, "policy", json_object_get(policy));
             }
@@ -258,7 +283,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
                 || json_object_array_length(results) > 4) {
                 json_object_put(body);
                 json_object_put(next);
-                return reject(request->request_id, "命令结果列表非法", reply);
+                return reject(request->request_id, 400, "命令结果列表非法", reply);
             }
             json_object_object_add(next, "results", json_object_get(results));
         }
@@ -414,7 +439,8 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
         }
         bridge->continuation[0] = '\0';
     }
-    if (response->type != MESSAGE_COMMAND_PROPOSAL) {
+    bool management = response->type == MESSAGE_WHITELIST_PROPOSAL;
+    if (response->type != MESSAGE_COMMAND_PROPOSAL && !management) {
         if (bridge->question_depth > 0) {
             return restore_question(bridge, response);
         }
@@ -435,6 +461,30 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
         const char *cwd = text_field(entry, "cwd");
         valid = id != NULL && *id != '\0' && strlen(id) <= 128 && command != NULL
             && *command != '\0' && strlen(command) <= 16384 && cwd != NULL && strlen(cwd) <= 512;
+    }
+    if (management) {
+        json_object *proposal = body == NULL ? NULL : json_object_object_get(body, "management");
+        const char *id = text_field(proposal, "id");
+        json_object *request = json_object_is_type(proposal, json_type_object)
+            ? json_object_object_get(proposal, "request") : NULL;
+        json_object *pending = json_object_is_type(state, json_type_object)
+            ? json_object_object_get(state, "pending") : NULL;
+        json_object *call = NULL;
+        if (json_object_is_type(pending, json_type_array)
+            && json_object_array_length(pending) == 1) {
+            call = json_object_array_get_idx(pending, 0);
+        }
+        const char *pending_id = text_field(call, "id");
+        const char *tool = text_field(call, "tool");
+        valid = bridge->whitelist_management && bridge->question_depth == 0
+            && commands == NULL && tool != NULL && strcmp(tool, "manage_whitelist") == 0
+            && json_object_is_type(state, json_type_object)
+            && json_object_is_type(proposal, json_type_object)
+            && json_object_is_type(request, json_type_object)
+            && json_object_is_type(pending, json_type_array)
+            && json_object_array_length(pending) == 1
+            && id != NULL && *id != '\0' && strlen(id) <= 128
+            && pending_id != NULL && strcmp(id, pending_id) == 0;
     }
     size_t retained_bytes = valid ? strlen(
         json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN)) : 0;
@@ -486,7 +536,15 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
 
 int task_bridge_expire(TaskBridge *bridge, Frame *response, time_t now)
 {
-    if (!bridge->waiting || now - bridge->touched < 900) {
+    time_t wait_seconds = 900;
+#ifdef RAGENT_TESTING
+    /* 仅测试二进制缩短授权等待，验证HTTP不会主动推送过期通知。 */
+    const char *setting = getenv("RAGENT_TEST_APPROVAL_SECONDS");
+    if (setting != NULL && strcmp(setting, "1") == 0) {
+        wait_seconds = 1;
+    }
+#endif
+    if (!bridge->waiting || now - bridge->touched < wait_seconds) {
         return 0;
     }
     uint64_t id = bridge->request_id;

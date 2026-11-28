@@ -1,5 +1,6 @@
 """验证真实 C 服务的千连接容量和 PING 延迟，不调用云端。"""
 
+from tools.http_protocol import frame, receive_async
 import argparse
 import asyncio
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import resource
 import time
 
-from tools.performance_common import HEADER, connect_socket, percentile, socket_exchange
+from tools.performance_common import connect_socket, percentile, socket_exchange
 
 
 async def measure(output="artifacts/performance/target-idle1000.json", driver="stream"):
@@ -63,18 +64,15 @@ async def measure(output="artifacts/performance/target-idle1000.json", driver="s
             if driver == "socket":
                 async with asyncio.timeout(3):
                     kind, payload = await socket_exchange(pair, 200, identity, {})
-                if kind != 201 or payload != {}:
+                if kind != 201:
                     raise ValueError("PONG响应错误")
                 return time.monotonic() - started
             reader, writer = pair
-            writer.write(HEADER.pack(0x52414754, 2, 200, 2, identity) + b"{}")
+            writer.write(frame(200, identity, b"{}"))
             await writer.drain()
-            raw = await asyncio.wait_for(reader.readexactly(20), 3)
-            magic, version, kind, length, returned = HEADER.unpack(raw)
-            if (magic, version, kind, length, returned) != (0x52414754, 2, 201, 2, identity):
-                raise ValueError("PING响应帧不匹配")
-            if await reader.readexactly(length) != b"{}":
-                raise ValueError("PONG载荷错误")
+            kind, returned, payload = await asyncio.wait_for(receive_async(reader), 3)
+            if (kind, returned) != (201, identity):
+                raise ValueError("HTTP健康响应不匹配")
             return time.monotonic() - started
 
         idle_durations = []

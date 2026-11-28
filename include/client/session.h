@@ -24,6 +24,8 @@ int client_interactive_request(Client *client, const ClientOptions *options,
     MessageType type, const char *query);
 /* 只切换本次本地会话的确认要求，不改变执行环境。返回切换后的确认要求。 */
 bool client_toggle_permissions(Client *client);
+int client_whitelist_command(Client *client, const ClientOptions *options,
+    const char *argument, size_t length);
 /* 记录编号从1开始；索引从0开始且须小于count，借用至会话销毁。 */
 size_t client_command_count(const Client *client);
 const CommandDetail *client_command_detail(const Client *client, size_t index);

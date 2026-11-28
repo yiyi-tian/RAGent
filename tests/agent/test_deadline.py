@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
-import struct
+from tools.http_protocol import frame, receive
 import subprocess
 import tempfile
 import threading
@@ -16,8 +16,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from aiohttp.test_utils import TestClient, TestServer
 from ragent.__main__ import create_app
 from test_http import available_port
-
-HEADER = struct.Struct(">IHHIQ")
 
 
 class DeadlineHandler(BaseHTTPRequestHandler):
@@ -102,20 +100,18 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                                 time.sleep(0.02)
                         else:
                             self.fail("C 服务启动失败")
-                        with connection, connection.makefile("rb") as stream:
+                        with (
+                            connection,
+                            socket.create_connection(("127.0.0.1", port), timeout=3) as second,
+                        ):
                             body = b'{"query":"test"}'
-                            frames = []
-                            for request_id in (1, 2):
-                                frames.append(
-                                    HEADER.pack(0x52414754, 2, 1, len(body), request_id) + body
-                                )
-                            frames.append(HEADER.pack(0x52414754, 2, 200, 2, 3) + b"{}")
-                            connection.sendall(b"".join(frames))
+                            connection.sendall(frame(1, 1, body))
+                            time.sleep(0.05)
+                            second.sendall(frame(1, 2, body))
                             results = {}
-                            for _ in range(3):
-                                _, _, kind, size, request_id = HEADER.unpack(stream.read(20))
-                                results[request_id] = (kind, json.loads(stream.read(size)))
-                            self.assertEqual(results[3], (201, {}))
+                            for peer in (connection, second):
+                                kind, request_id, response = receive(peer)
+                                results[request_id] = (kind, response)
                             self.assertEqual(results[2][1]["code"], "UPSTREAM_TIMEOUT")
                             if expired:
                                 self.assertEqual(DeadlineHandler.requests, [])

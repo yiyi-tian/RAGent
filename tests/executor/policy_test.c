@@ -79,8 +79,8 @@ int main(void)
                 json_object_to_json_string(result));
         }
         assert(level == cases[index].level);
-        assert(json_object_get_boolean(json_object_object_get(result, "requires_confirmation"))
-            == (level != 1));
+        assert(json_object_get_boolean(json_object_object_get(result, "host_readonly_allowed"))
+            == (level == 1));
         assert(strcmp(json_object_get_string(json_object_object_get(result, "environment")),
                    level == 1 ? "host_readonly" : "container")
             == 0);

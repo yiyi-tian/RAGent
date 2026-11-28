@@ -1,5 +1,6 @@
 """有调用预算的真实 Agent 端到端基准；只读知识库。"""
 
+from tools.http_protocol import frame, read_http_message, decode
 import argparse
 import asyncio
 import fcntl
@@ -25,7 +26,7 @@ from ragent.model import DeepSeekModel
 from ragent.retrieval import ManualRetriever
 from rag.services import configured_services
 
-from tools.performance_common import HEADER, percentile
+from tools.performance_common import percentile
 
 REQUEST = contextvars.ContextVar("request", default="")
 QUERIES = {
@@ -388,37 +389,25 @@ async def measure(args):
                                     )
                                     row["mode"] = request_mode
                                     kind = {"chat": 1, "rag": 2, "agent": 4}[request_mode]
-                                    writer.write(
-                                        HEADER.pack(0x52414754, 2, kind, len(body), request_id)
-                                        + body
-                                    )
+                                    writer.write(frame(kind, request_id, body))
                                     await writer.drain()
-                                    magic, version, kind, length, returned = HEADER.unpack(
-                                        await reader.readexactly(20)
-                                    )
-                                    if (magic, version, returned) != (
-                                        0x52414754,
-                                        2,
-                                        request_id,
-                                    ) or length > 1048576:
+                                    start_line, headers, raw = await read_http_message(reader)
+                                    kind, returned, payload = decode(start_line, headers, raw)
+                                    if returned != request_id:
+                                        raise ValueError("HTTP响应ID非法")
+                                    row["response_bytes"] = len(raw)
+                                    row["answer_chars"] = len(payload.get("text", ""))
+                                    row["code"] = payload.get("code", "OK") if kind == 101 else "OK"
+                                    if kind not in (100, 101):
                                         row["code"] = "PROTOCOL_ERROR"
-                                    else:
-                                        payload = json.loads(await reader.readexactly(length))
-                                        row["response_bytes"] = length
-                                        row["answer_chars"] = len(payload.get("text", ""))
-                                        row["code"] = (
-                                            payload.get("code", "OK") if kind == 101 else "OK"
-                                        )
-                                        if kind not in (100, 101):
-                                            row["code"] = "PROTOCOL_ERROR"
-                                        if kind == 100:
-                                            if any(
-                                                action["status"] == "failed"
-                                                for action in payload.get("actions", [])
-                                            ) or payload["text"].startswith(("达到工具", "请求超时")):
-                                                row["code"] = "PARTIAL"
-                                            if mode != "chat" and not payload.get("sources"):
-                                                row["code"] = "NO_EVIDENCE"
+                                    if kind == 100:
+                                        if any(
+                                            action["status"] == "failed"
+                                            for action in payload.get("actions", [])
+                                        ) or payload["text"].startswith(("达到工具", "请求超时")):
+                                            row["code"] = "PARTIAL"
+                                        if mode != "chat" and not payload.get("sources"):
+                                            row["code"] = "NO_EVIDENCE"
                             except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError):
                                 row["code"] = "IO_ERROR"
                             finally:

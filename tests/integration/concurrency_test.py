@@ -25,15 +25,21 @@ class ConcurrencyTests(unittest.TestCase):
             "--worker-threads", "1", "--task-capacity", "1", "--result-capacity", "1"
         )
         try:
-            with server.connect() as first:
+            with (
+                server.connect() as first,
+                server.connect() as queued,
+                server.connect() as rejected,
+            ):
                 first.sendall(frame(request_id=1))
                 wait_for_log(server, "stage=task_start req=1")
-                first.sendall(frame(request_id=2) + frame(request_id=3) + frame(200, 4, b"{}"))
-                responses = {response[1]: response for response in (receive(first), receive(first))}
-                self.assertEqual(responses[3][0], 101)
-                self.assertEqual(responses[3][2]["code"], "SERVER_BUSY")
-                self.assertEqual(responses[4], (201, 4, {}))
-                # 原连接断开后，已接纳任务的完成结果不可进入新连接。
+                queued.sendall(frame(request_id=2))
+                time.sleep(0.05)
+                rejected.sendall(frame(request_id=3))
+                response = receive(rejected)
+                self.assertEqual(response[0], 101)
+                self.assertEqual(response[2]["code"], "SERVER_BUSY")
+                rejected.sendall(frame(200, 4, b"{}"))
+                self.assertEqual(receive(rejected), (201, 4, {}))
             wait_for_log(server, "stage=close reason=连接断开")
             with server.connect() as second:
                 second.sendall(frame(200, 1, b"{}"))
@@ -46,7 +52,7 @@ class ConcurrencyTests(unittest.TestCase):
         finally:
             server.close()
 
-    def test_out_of_order_completions(self):
+    def test_pipelined_responses_stay_in_request_order(self):
         os.environ["RAGENT_TEST_DELAY_FIRST_ONLY"] = "1"
         try:
             server = RunningServer("--worker-threads", "2")
@@ -57,8 +63,8 @@ class ConcurrencyTests(unittest.TestCase):
                 connection.sendall(frame(request_id=1))
                 wait_for_log(server, "stage=task_start req=1")
                 connection.sendall(frame(request_id=2))
-                self.assertEqual(receive(connection)[1], 2)
                 self.assertEqual(receive(connection)[1], 1)
+                self.assertEqual(receive(connection)[1], 2)
         finally:
             server.close()
 

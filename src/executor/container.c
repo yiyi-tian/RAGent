@@ -327,7 +327,7 @@ int container_command(const char *command,
     memset(outcome, 0, sizeof(*outcome));
     CommandResult *result = &outcome->command;
     if (deadline <= 0) {
-        deadline = command_now_ms() + 120000;
+        deadline = command_now_ms() + COMMAND_CONTAINER_TIMEOUT_MS;
     }
     if (!rootless(socket, deadline, monitor, context, cancelled)) {
         return failed(result, "rootless隔离、seccomp或cgroup不可用，未执行");
@@ -538,7 +538,7 @@ int container_command(const char *command,
         failed(result, "无法完成本次授权与隔离配置，未执行");
         goto cleanup;
     }
-    status = docker(socket, create.values, 120000, deadline,
+    status = docker(socket, create.values, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
         monitor, context, cancelled, &captured);
     destroy_arguments(&create);
     if (status != 0) {
@@ -547,7 +547,8 @@ int container_command(const char *command,
     }
     // 准备阶段共用请求剩余时限，避免冷启动被额外的10秒上限提前中断。
     char *start[] = { "start", name, NULL };
-    if (docker(socket, start, 120000, deadline, monitor, context, cancelled, &captured) != 0) {
+    if (docker(socket, start, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
+            monitor, context, cancelled, &captured) != 0) {
         failed(result, "容器启动失败，未执行");
         status = -1;
         goto cleanup;
@@ -564,7 +565,8 @@ int container_command(const char *command,
                         "ok=ok and (p/'cpu.max').read_text().strip()=='100000 100000'\n"
                         "print(json.dumps({'ok':bool(ok),'device':s.st_dev,'inode':s.st_ino}))\n";
     char *check[] = { "exec", name, "/usr/bin/python3", "-I", "-S", "-c", (char *)probe, NULL };
-    if (docker(socket, check, 120000, deadline, monitor, context, cancelled, &captured) != 0) {
+    if (docker(socket, check, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
+            monitor, context, cancelled, &captured) != 0) {
         failed(result, "隔离探针不可用，未执行");
         status = -1;
         goto cleanup;
@@ -613,7 +615,7 @@ int container_command(const char *command,
         NULL,
         0,
         65536,
-        command_time_left(deadline, 120000),
+        command_time_left(deadline, COMMAND_CONTAINER_TIMEOUT_MS),
         -1,
         monitor,
         context,

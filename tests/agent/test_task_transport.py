@@ -7,7 +7,7 @@ import pty
 import re
 import time
 from pathlib import Path
-import struct
+from tools.http_protocol import exchange
 import tempfile
 import unittest
 
@@ -368,18 +368,72 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 await process.wait()
             os.close(master)
 
-    async def test_default_read_only_confirmation_and_command_color(self):
-        output = await self.interactive_client("pwd", [("是否执行？", "y")])
+    async def noninteractive_client(self, command):
+        self.model.command = command
+        self.model.calls = 0
+        client = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
+        process = await asyncio.create_subprocess_exec(
+            str(client),
+            "--port",
+            str(self.port),
+            "--mode",
+            "cmd",
+            "--query",
+            "测试命令",
+            cwd=self.directory.name,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        output, errors = await asyncio.wait_for(process.communicate(), 15)
+        return process.returncode, output.decode(), errors.decode()
+
+    async def test_default_read_only_runs_without_confirmation_and_keeps_command_color(self):
+        output = await self.interactive_client("pwd", [])
         self.assertIn("[风险：低]", output)
         self.assertIn("\033[1;38;2;102;204;255mpwd\033[0m", output)
+        self.assertNotIn("是否执行？", output)
         self.assertEqual(self.model.calls, 2)
 
-    async def test_no_color_keeps_command_plain(self):
-        output = await self.interactive_client("pwd", [("是否执行？", "n")], no_color=True)
-        self.assertNotIn("\033[1;38;2;102;204;255m", output)
-        self.assertEqual(self.model.calls, 1)
+    async def test_default_read_only_find_pipeline_without_tty(self):
+        root = Path(self.directory.name)
+        (root / "README.md").write_text("root")
+        (root / "docs").mkdir()
+        (root / "docs/Readme.txt").write_text("docs")
+        (root / ".venv").mkdir()
+        (root / ".venv/README.md").write_text("excluded")
+        command = (
+            "find . -path ./.venv -prune -o -path ./.git -prune "
+            "-o -iname '*readme*' -print | wc -l"
+        )
+        code, output, errors = await self.noninteractive_client(command)
+        self.assertEqual(code, 0, errors)
+        self.assertNotIn("是否执行？", output + errors)
+        self.assertEqual(self.model.calls, 2)
+        facts = json.loads(str(self.model.results[-1].content))
+        self.assertEqual(facts["status"], "success")
+        self.assertEqual(facts["output"].strip(), "2")
 
-    async def permission_session(self, command):
+    async def test_risky_find_mixed_chain_and_network_require_confirmation_without_tty(self):
+        for command in (
+            "find . -name '*.tmp' -delete",
+            "pwd && touch must-not-write",
+            "curl https://example.com",
+        ):
+            with self.subTest(command=command):
+                code, output, errors = await self.noninteractive_client(command)
+                self.assertEqual(code, 3, errors)
+                self.assertIn("需要交互确认", output + errors)
+                self.assertEqual(self.model.calls, 1)
+                self.assertFalse((Path(self.directory.name) / "must-not-write").exists())
+
+    async def test_no_color_keeps_command_plain(self):
+        output = await self.interactive_client("pwd", [], no_color=True)
+        self.assertNotIn("\033[1;38;2;102;204;255m", output)
+        self.assertNotIn("是否执行？", output)
+        self.assertEqual(self.model.calls, 2)
+
+    async def permission_session(self, command, read_only=False):
         model = PermissionModel(command)
         self.model.history_model = model
         client = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
@@ -404,17 +458,22 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-        self.assertEqual(process.returncode, 3, errors.decode())
-        self.assertEqual(model.calls, 3)
+        if read_only:
+            self.assertEqual(process.returncode, 0, errors.decode())
+            self.assertEqual(model.calls, 4)
+            self.assertNotIn("需要交互确认", output.decode() + errors.decode())
+        else:
+            self.assertEqual(process.returncode, 3, errors.decode())
+            self.assertEqual(model.calls, 3)
+            self.assertIn("需要交互确认", output.decode() + errors.decode())
         self.assertIn("当前执行权限：自动执行（本次会话有效）", output.decode())
         self.assertIn("当前执行权限：逐项确认（本次会话有效）", output.decode())
         self.assertIn("此命令不接受参数", output.decode())
         self.assertNotIn(b"\033[", errors)
-        self.assertIn("需要交互确认", output.decode() + errors.decode())
         return model
 
-    async def test_permissions_toggle_auto_read_and_back_to_confirmation(self):
-        model = await self.permission_session("pwd")
+    async def test_permissions_toggle_keeps_read_only_automatic_in_both_modes(self):
+        model = await self.permission_session("pwd", read_only=True)
         facts = json.loads(str(model.results[-1].content))
         self.assertIn(self.directory.name, facts["output"])
 
@@ -780,7 +839,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("record-10", previous)
         self.assertNotIn("record-9", previous)
         self.assertIn("record-18", previous)
-        self.assertEqual(len(model.requests[-1]), 19)
+        self.assertEqual(len(model.requests[-1]), 20)
         historical_answers = [
             message.content for message in model.requests[-1] if isinstance(message, AIMessage)
         ]
@@ -975,13 +1034,48 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
     async def exchange(self, kind, identity, payload, reader=None, writer=None):
         reader = reader or self.reader
         writer = writer or self.writer
-        body = json.dumps(payload).encode()
-        writer.write(struct.pack("!IHHIQ", 0x52414754, 2, kind, len(body), identity) + body)
-        await writer.drain()
-        header = await asyncio.wait_for(reader.readexactly(20), 5)
-        _, _, returned, size, returned_id = struct.unpack("!IHHIQ", header)
-        self.assertEqual(identity, returned_id)
-        return returned, json.loads(await reader.readexactly(size))
+        return await exchange(reader, writer, kind, identity, payload)
+
+    async def test_expired_approval_waits_for_http_request(self):
+        from tools.http_protocol import frame, parse_head, decode
+
+        server_path = Path(os.environ["RAGENT_SERVER"]).with_name("agent-server-test")
+        config = Path(self.directory.name) / "agent.json"
+        process = await asyncio.create_subprocess_exec(
+            str(server_path),
+            "--config",
+            str(config),
+            env=dict(os.environ, RAGENT_TEST_APPROVAL_SECONDS="1"),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        writer = None
+        try:
+            assert process.stdout is not None
+            line = await asyncio.wait_for(process.stdout.readline(), 10)
+            port = int(line.strip().rsplit(b":", 1)[1])
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            await exchange(reader, writer, 7, 1, {"name": "expiry-test"})
+            kind, proposal = await exchange(reader, writer, 3, 2, {"query": "创建文件"})
+            self.assertEqual(kind, 102)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), 2.2)
+            body = json.dumps({"continuation": proposal["continuation"]}).encode()
+            writer.write(frame(8, 2, body))
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            start, headers, length = parse_head(raw)
+            self.assertIn(" 410 ", start)
+            _, identity, response = decode(start, headers, await reader.readexactly(length))
+            self.assertEqual(identity, 2)
+            self.assertEqual(response["code"], "UPSTREAM_TIMEOUT")
+        finally:
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            if process.returncode is None:
+                process.terminate()
+            await asyncio.wait_for(process.wait(), 10)
 
     async def start_task(self):
         kind, _ = await self.exchange(7, 1, {"name": "local-project", "revisions": True})
@@ -1136,14 +1230,13 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 ("是否执行？", "?"),
                 ("追问>", "先检查目录"),
                 ("是否执行？", "y"),
-                ("是否执行？", "y"),
             ],
             interactive=True,
             unexecuted="original-approved",
         )
         self.assertTrue((Path(self.directory.name) / "original-approved").exists())
         self.assertIn("查证解释完成", output)
-        self.assertEqual(output.count("是否执行？"), 3)
+        self.assertEqual(output.count("是否执行？"), 2)
         self.assertTrue(any(isinstance(item, ToolMessage) for item in self.model.questions[-1]))
 
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
@@ -1272,7 +1365,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             stderr=asyncio.subprocess.PIPE,
         )
         output, errors = await asyncio.wait_for(
-            process.communicate("/permissions\n/cmd 查看工作目录\n/exit\n".encode()), 15
+            process.communicate("/cmd 查看工作目录\n/exit\n".encode()), 15
         )
         self.assertEqual(process.returncode, 0, errors.decode())
         self.assertIn("根据本地结果完成", output.decode())

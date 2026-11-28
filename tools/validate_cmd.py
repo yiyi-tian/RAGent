@@ -165,8 +165,8 @@ async def run(options):
                 arguments = [str(project / "build/agent"), "--port", str(port)]
                 input_text = None
                 if observation_case:
-                    # 免确认仅用于受上方中介严格限制为pwd的用例，不授权模型生成的任意操作。
-                    input_text = f"/permissions\n/{mode} {query}\n/exit\n".encode()
+                    # 只读命令按默认策略执行，上方中介仍严格限制为pwd。
+                    input_text = f"/{mode} {query}\n/exit\n".encode()
                 else:
                     arguments.extend(["--mode", mode, "--query", query])
                 client = await asyncio.create_subprocess_exec(

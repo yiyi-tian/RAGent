@@ -1,5 +1,6 @@
 """固定工作进程的端到端对照，预算由父进程唯一持有。"""
 
+from tools.http_protocol import frame, receive_async
 import asyncio
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from ragent.errors import ModelError
 from ragent.workers import WorkerGroup
 from tools.benchmark_agent import Budget, REQUEST, RETRIEVAL_QUERIES, instrument_services
 from tools.benchmark_agent import memory, stage_summary
-from tools.performance_common import HEADER, percentile
+from tools.performance_common import percentile
 
 
 def process_cpu(pid):
@@ -323,21 +324,13 @@ async def clients(port, args):
                 async with asyncio.timeout(130):
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     body = json.dumps({"query": query}).encode()
-                    writer.write(
-                        HEADER.pack(0x52414754, 2, 2 if mode == "rag" else 4, len(body), identity)
-                        + body
-                    )
+                    writer.write(frame(2 if mode == "rag" else 4, identity, body))
                     await writer.drain()
                     row["sent_s"] = time.monotonic()
-                    header = HEADER.unpack(await reader.readexactly(20))
-                    if (
-                        header[:2] != (0x52414754, 2)
-                        or header[4] != identity
-                        or header[3] > 1048576
-                    ):
-                        raise ValueError("响应帧头非法")
-                    payload = json.loads(await reader.readexactly(header[3]))
-                    if header[2] == 101:
+                    kind, returned, payload = await receive_async(reader)
+                    if returned != identity:
+                        raise ValueError("HTTP响应ID非法")
+                    if kind == 101:
                         code = payload.get("code")
                         if code not in (
                             "INVALID_REQUEST",
@@ -349,7 +342,7 @@ async def clients(port, args):
                             raise ValueError("错误响应代码非法")
                         row["code"] = code
                     elif (
-                        header[2] == 100
+                        kind == 100
                         and isinstance(payload.get("text"), str)
                         and payload["text"].strip()
                     ):

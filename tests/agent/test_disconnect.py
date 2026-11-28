@@ -4,29 +4,13 @@ import json
 import os
 from pathlib import Path
 import socket
-import struct
+from tools.http_protocol import frame, receive
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-HEADER = struct.Struct("!IHHIQ")
-
-
-def receive(connection):
-    def exact(size):
-        data = bytearray()
-        while len(data) < size:
-            chunk = connection.recv(size - len(data))
-            if not chunk:
-                raise ConnectionError("响应中途断开")
-            data.extend(chunk)
-        return data
-
-    header = HEADER.unpack(exact(20))
-    return header, json.loads(exact(header[3]))
 
 
 @unittest.skipUnless(os.environ.get("RAGENT_SERVER"), "需要C服务")
@@ -85,23 +69,17 @@ class DisconnectTests(unittest.TestCase):
                     with socket.create_connection(("127.0.0.1", port), timeout=3) as first:
                         first.settimeout(3)
                         body = b'{"query":"blocked"}'
-                        first.sendall(HEADER.pack(0x52414754, 2, 1, len(body), 1) + body)
+                        first.sendall(frame(1, 1, body))
                         self.assertTrue(entered.wait(3))
                         body = b'{"query":"must-not-run"}'
-                        first.sendall(
-                            HEADER.pack(0x52414754, 2, 1, len(body), 2)
-                            + body
-                            + HEADER.pack(0x52414754, 2, 200, 2, 3)
-                            + b"{}"
-                        )
-                        self.assertEqual(receive(first)[0][2], 201)
+                        first.sendall(frame(1, 2, body))
                     started = time.monotonic()
                     with socket.create_connection(("127.0.0.1", port), timeout=3) as second:
                         second.settimeout(3)
                         body = b'{"query":"new"}'
-                        second.sendall(HEADER.pack(0x52414754, 2, 1, len(body), 1) + body)
-                        header, response = receive(second)
-                        self.assertEqual(header[2], 100)
+                        second.sendall(frame(1, 1, body))
+                        kind, _, response = receive(second)
+                        self.assertEqual(kind, 100)
                         self.assertEqual(response["text"], "ok")
                     self.assertLess(time.monotonic() - started, 3)
                     self.assertEqual(requests, ["blocked", "new"])

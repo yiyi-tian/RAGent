@@ -3,18 +3,21 @@
 #include <errno.h>
 #include <json-c/json.h>
 #include <poll.h>
+#include <inttypes.h>
+#include "picohttpparser.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
-/* 独立生成线上帧，避免与服务端共用编解码而掩盖协议问题。 */
+/* 独立生成HTTP报文，避免与服务端共用编解码而掩盖协议问题。 */
 typedef struct {
     int fd;
     bool connecting;
@@ -25,7 +28,8 @@ typedef struct {
     unsigned char *request;
     size_t request_length;
     size_t sent;
-    unsigned char header[22];
+    unsigned response_kind;
+    size_t capacity;
     size_t received;
     unsigned char *body;
     size_t length;
@@ -109,12 +113,10 @@ static int load_business(json_object *settings)
     return 0;
 }
 
-static uint64_t number(const unsigned char *bytes, size_t length);
-
 static bool business_response(Peer *peer, json_object *body)
 {
     json_object *value = NULL;
-    if (number(peer->header + 6, 2) == 101) {
+    if (peer->response_kind == 101) {
         if (!json_object_object_get_ex(body, "code", &value) ||
             !json_object_is_type(value, json_type_string) ||
             json_object_get_string_len(value) >= (int)sizeof(peer->code)) {
@@ -163,15 +165,6 @@ static bool business_response(Peer *peer, json_object *body)
     return true;
 }
 
-static uint64_t number(const unsigned char *bytes, size_t length)
-{
-    uint64_t value = 0;
-    for (size_t i = 0; i < length; ++i) {
-        value = (value << 8) | bytes[i];
-    }
-    return value;
-}
-
 static int compare(const void *a, const void *b)
 {
     double left = *(const double *)a;
@@ -190,30 +183,41 @@ static double p95(double *values, size_t count)
 
 static int prepare(Peer *peer, unsigned kind, uint64_t identity, const char *body)
 {
-    size_t length = strlen(body);
+    size_t length = kind == 200 ? 0 : strlen(body);
     free(peer->request);
     free(peer->body);
     peer->body = NULL;
-    peer->request = malloc(20 + length);
+    peer->capacity = 0;
+    char header[512];
+    const char *path = "/v1/rag";
+    if (kind == 200) {
+        path = "/health";
+    } else if (kind == 4) {
+        path = "/v1/agent";
+    }
+    int count = snprintf(header, sizeof(header),
+        "%s %s HTTP/1.1\r\nHost: localhost\r\nRagent-Request-Id: %" PRIu64 "\r\n"
+        "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+        kind == 200 ? "GET" : "POST", path, identity, length);
+    if (count < 0 || (size_t)count >= sizeof(header)) {
+        peer->request = NULL;
+        return -1;
+    }
+    peer->request = malloc((size_t)count + length);
     if (peer->request == NULL) {
         return -1;
     }
-    peer->request_length = 20 + length;
+    memcpy(peer->request, header, (size_t)count);
+    if (length > 0) {
+        memcpy(peer->request + count, body, length);
+    }
+    peer->request_length = (size_t)count + length;
     peer->sent = 0;
     peer->received = 0;
     peer->length = 0;
     peer->done = false;
     peer->kind = kind;
     peer->identity = identity;
-    memcpy(peer->request, "RAGT\0\2", 6);
-    peer->request[6] = (unsigned char)(kind >> 8);
-    peer->request[7] = (unsigned char)kind;
-    uint32_t size = htonl((uint32_t)length);
-    memcpy(peer->request + 8, &size, 4);
-    for (size_t i = 0; i < 8; ++i) {
-        peer->request[19 - i] = (unsigned char)(identity >> (8 * i));
-    }
-    memcpy(peer->request + 20, body, length);
     peer->started = now();
     return peer->started < 0 ? -1 : 0;
 }
@@ -296,71 +300,114 @@ static int advance(Peer *peer, short events)
     if ((events & (POLLIN | POLLERR | POLLHUP)) == 0) {
         return 0;
     }
-    if (peer->kind == 200) {
-        while (peer->received < 22) {
-            ssize_t count = receive_bytes(peer->fd, peer->header + peer->received,
-                                          22 - peer->received);
-            if (count <= 0) {
-                return (int)count;
-            }
-            peer->received += (size_t)count;
-        }
-        if (memcmp(peer->header, "RAGT\0\2", 6) != 0 ||
-            number(peer->header + 6, 2) != 201 || number(peer->header + 8, 4) != 2 ||
-            number(peer->header + 12, 8) != peer->identity ||
-            memcmp(peer->header + 20, "{}", 2) != 0) {
-            return -1;
-        }
-        peer->done = true;
-        peer->finished = now();
-        return peer->finished < 0 ? -1 : 0;
-    }
     while (!peer->done) {
-        bool header = peer->received < 20;
-        size_t offset = header ? peer->received : peer->received - 20;
-        size_t wanted = header ? 20 - offset : peer->length - offset;
-        unsigned char *destination = header ? peer->header + offset : peer->body + offset;
-        ssize_t count = receive_bytes(peer->fd, destination, wanted);
-        if (count <= 0) {
-            return (int)count;
-        }
-        peer->received += (size_t)count;
-        if (header && peer->received == 20) {
-            if (memcmp(peer->header, "RAGT\0\2", 6) != 0 ||
-                number(peer->header + 12, 8) != peer->identity ||
-                (number(peer->header + 6, 2) != 101U &&
-                 (!business_mode || number(peer->header + 6, 2) != 100U))) {
-                return -1;
-            }
-            peer->length = (size_t)number(peer->header + 8, 4);
-            if (peer->length == 0 || peer->length > 1048576) {
-                return -1;
-            }
-            peer->body = calloc(peer->length + 1, 1);
+        if (peer->body == NULL) {
+            peer->capacity = 16384;
+            peer->body = malloc(peer->capacity);
             if (peer->body == NULL) {
                 return -1;
             }
         }
-        if (peer->received == 20 + peer->length) {
-            json_object *body = parse_object((char *)peer->body, peer->length);
-            json_object *code = NULL;
-            bool valid;
-            if (business_mode) {
-                valid = body != NULL && business_response(peer, body);
-            } else {
-                valid = body != NULL && json_object_object_get_ex(body, "code", &code) &&
-                        json_object_is_type(code, json_type_string) &&
-                        strcmp(json_object_get_string(code), "SERVER_BUSY") == 0;
-            }
-            json_object_put(body);
-            if (!valid) {
+        ssize_t count = receive_bytes(peer->fd, peer->body + peer->received,
+            peer->capacity - peer->received);
+        if (count <= 0) {
+            return (int)count;
+        }
+        peer->received += (size_t)count;
+        struct phr_header headers[64];
+        size_t header_count = 64;
+        int minor;
+        int status;
+        const char *message;
+        size_t message_length;
+        int parsed = phr_parse_response((const char *)peer->body, peer->received, &minor,
+            &status, &message, &message_length, headers, &header_count, 0);
+        if (parsed == -2 && peer->received < 16384) {
+            continue;
+        }
+        if (parsed < 0 || parsed > 16384 || minor > 1) {
+            return -1;
+        }
+        bool seen = false;
+        for (size_t index = 0; index < header_count; ++index) {
+            struct phr_header *header = &headers[index];
+            if (header->name == NULL) {
                 return -1;
             }
-            peer->done = true;
-            peer->finished = now();
-            if (peer->finished < 0) {
+            if (header->name_len == 17
+                && strncasecmp(header->name, "Transfer-Encoding", 17) == 0) {
                 return -1;
             }
+            if (header->name_len == 14
+                && strncasecmp(header->name, "Content-Length", 14) == 0) {
+                if (seen || header->value_len == 0 || header->value_len > 7) {
+                    return -1;
+                }
+                seen = true;
+                peer->length = 0;
+                for (size_t digit = 0; digit < header->value_len; ++digit) {
+                    if (header->value[digit] < '0' || header->value[digit] > '9') {
+                        return -1;
+                    }
+                    peer->length = peer->length * 10 + (size_t)(header->value[digit] - '0');
+                }
+            }
+        }
+        if (!seen || peer->length == 0 || peer->length > 1048576) {
+            return -1;
+        }
+        size_t total = (size_t)parsed + peer->length;
+        if (peer->received < total) {
+            if (peer->capacity < total) {
+                unsigned char *resized = realloc(peer->body, total);
+                if (resized == NULL) {
+                    return -1;
+                }
+                peer->body = resized;
+                peer->capacity = total;
+            }
+            continue;
+        }
+        if (peer->received != total) {
+            return -1;
+        }
+        json_object *body = parse_object((char *)peer->body + parsed, peer->length);
+        json_object *identity = json_object_object_get(body, "request_id");
+        json_object *kind = json_object_object_get(body, "kind");
+        char expected[32];
+        snprintf(expected, sizeof(expected), "%" PRIu64, peer->identity);
+        bool valid = json_object_is_type(identity, json_type_string)
+            && strcmp(json_object_get_string(identity), expected) == 0
+            && json_object_is_type(kind, json_type_string);
+        const char *name = valid ? json_object_get_string(kind) : "";
+        peer->response_kind = 0;
+        if (strcmp(name, "error") == 0) {
+            peer->response_kind = 101;
+        } else if (strcmp(name, "response") == 0) {
+            peer->response_kind = 100;
+        } else if (strcmp(name, "health") == 0) {
+            peer->response_kind = 201;
+        }
+        valid = valid && ((status >= 400) == (peer->response_kind == 101));
+        if (peer->kind == 200) {
+            valid = valid && status == 200 && peer->response_kind == 201;
+        } else if (business_mode) {
+            valid = valid && (peer->response_kind == 100 || peer->response_kind == 101)
+                && business_response(peer, body);
+        } else {
+            json_object *code = json_object_object_get(body, "code");
+            valid = valid && peer->response_kind == 101
+                && json_object_is_type(code, json_type_string)
+                && strcmp(json_object_get_string(code), "SERVER_BUSY") == 0;
+        }
+        json_object_put(body);
+        if (!valid) {
+            return -1;
+        }
+        peer->done = true;
+        peer->finished = now();
+        if (peer->finished < 0) {
+            return -1;
         }
     }
     return 0;

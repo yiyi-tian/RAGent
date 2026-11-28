@@ -134,7 +134,7 @@ static int load_config(const char *path, ServerOptions *options, char *error, si
         } else if (strcmp(key, "max_pending_bytes") == 0) {
             if (parse_config_number(value,
                                     key,
-                                    RAGENT_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
+                                    RAGENT_MAX_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
                                     64U * 1024U * 1024U,
                                     &options->max_pending_bytes,
                                     error,
@@ -213,7 +213,7 @@ int server_parse_options(int argc, char **argv, ServerOptions *options,
             options->max_connections = parsed;
         } else if (strcmp(argument, "--max-pending-bytes") == 0) {
             if (parse_unsigned(value,
-                               RAGENT_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
+                               RAGENT_MAX_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
                                64U * 1024U * 1024U,
                                &parsed) != 0) {
                 goto invalid_number;

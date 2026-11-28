@@ -140,7 +140,11 @@ def remote_inventory(store) -> dict:
 
 
 def embed_chunks(
-    chunks: list[dict], cache: VectorCache, embedding, stopped
+    chunks: list[dict],
+    cache: VectorCache,
+    embedding,
+    stopped,
+    expected_dimension: int | None = None,
 ) -> tuple[list[list[float]], int]:
     keys = [cache.vector_key(chunk["text"]) for chunk in chunks]
     vectors = {}
@@ -157,6 +161,10 @@ def embed_chunks(
             stopped,
             f"Embedding {chunks[0]['source']}批次（起始分块{chunks[0]['chunk_id']}）",
         )
+        if expected_dimension is not None and any(
+            len(vector) != expected_dimension for vector in received
+        ):
+            raise ServiceError("Embedding返回维度与已有集合不匹配，未缓存该批向量")
         cache.save_vectors(list(missing), received)
         vectors.update(zip(missing, received, strict=True))
     return [vectors[key] for key in keys], sum(len(text) for text in missing.values())

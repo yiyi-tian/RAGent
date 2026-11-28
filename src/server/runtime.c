@@ -33,6 +33,11 @@ typedef struct {
     int socket_fd;
     uint64_t id;
     uint64_t last_request_id;
+    uint64_t expired_task_id;
+    bool in_flight;
+    bool close_after_response;
+    int64_t received_ms;
+    int64_t body_started_ms;
     WorkerLifetime *lifetime;
     TaskBridge task;
     FrameDecoder decoder;
@@ -53,6 +58,13 @@ typedef struct {
     uint64_t next_connection_id;
     WorkerPool *workers;
 } Server;
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
 static int watch_fd(Server *server, int operation, int fd, uint64_t id, uint32_t flags)
 {
@@ -104,7 +116,13 @@ static size_t find_connection(const Server *server, uint64_t id)
 
 static int update_interest(Server *server, Connection *connection)
 {
-    uint32_t interest = EPOLLIN | EPOLLRDHUP | (connection->output_head ? EPOLLOUT : 0U);
+    uint32_t interest = EPOLLRDHUP;
+    if (!connection->in_flight && !connection->close_after_response) {
+        interest |= EPOLLIN;
+    }
+    if (connection->output_head != NULL) {
+        interest |= EPOLLOUT;
+    }
     if (interest == connection->interest) {
         return 0;
     }
@@ -121,10 +139,24 @@ static int queue_frame(Server *server, Connection *connection, Frame *frame)
         && agent_http_add_model_info(frame) != 0) {
         return -1;
     }
+    frame->http_close = connection->close_after_response;
     OutputChunk *chunk = calloc(1, sizeof(*chunk));
-    if (chunk == NULL || frame_encode(frame, &chunk->data, &chunk->length) != 0) {
-        free(chunk);
+    if (chunk == NULL) {
         return -1;
+    }
+    if (frame_encode(frame, &chunk->data, &chunk->length) != 0) {
+        Frame error = {0};
+        int status = frame_make_error(frame->request_id, "INTERNAL_ERROR",
+            "编码后的HTTP响应超过上限或编码失败", &error);
+        error.http_close = connection->close_after_response;
+        if (status == 0) {
+            status = frame_encode(&error, &chunk->data, &chunk->length);
+        }
+        frame_destroy(&error);
+        if (status != 0) {
+            free(chunk);
+            return -1;
+        }
     }
     if (chunk->length > server->options.max_pending_bytes - connection->pending_bytes) {
         free(chunk->data);
@@ -148,10 +180,26 @@ static int process_frame(Server *server, uint64_t connection_id, Connection *con
     bool continuation = agent_http_tasks_enabled() &&
         (request->type == MESSAGE_COMMAND_RESULT || request->type == MESSAGE_TASK_CANCEL ||
          request->type == MESSAGE_TASK_HEARTBEAT || request->type == MESSAGE_COMMAND_QUESTION);
-    if (request->request_id == 0 ||
-        (!continuation && request->request_id <= connection->last_request_id)) {
-        errno = EPROTO;
-        return -1;
+    if (request->request_id == 0) {
+        if (connection->last_request_id == UINT64_MAX) {
+            errno = EPROTO;
+            return -1;
+        }
+        request->request_id = connection->last_request_id + 1;
+    }
+    if ((!continuation && request->request_id <= connection->last_request_id)
+        || (continuation && request->request_id == connection->expired_task_id)) {
+        Frame error = {0};
+        bool expired = continuation && request->request_id == connection->expired_task_id;
+        if (frame_make_error(request->request_id,
+                expired ? "UPSTREAM_TIMEOUT" : "INVALID_REQUEST",
+                expired ? "授权等待超时，任务已结束" : "request_id必须递增", &error) != 0) {
+            return -1;
+        }
+        error.http_status = expired ? 410 : 400;
+        int result = queue_frame(server, connection, &error);
+        frame_destroy(&error);
+        return result;
     }
     if (!continuation) {
         connection->last_request_id = request->request_id;
@@ -208,10 +256,54 @@ static int process_frame(Server *server, uint64_t connection_id, Connection *con
     return 0;
 }
 
-static int read_requests(Server *server, uint64_t connection_id, Connection *connection)
+static int http_error(Server *server, Connection *connection, uint64_t request_id, unsigned status,
+    const char *message)
+{
+    Frame error = {0};
+    if (frame_make_error(request_id, "INVALID_REQUEST", message, &error) != 0) {
+        return -1;
+    }
+    error.http_status = status;
+    connection->in_flight = true;
+    connection->close_after_response = true;
+    int result = queue_frame(server, connection, &error);
+    frame_destroy(&error);
+    return result;
+}
+
+static int process_buffered(Server *server, Connection *connection)
+{
+    if (connection->in_flight || connection->close_after_response
+        || frame_decoder_empty(&connection->decoder)) {
+        return 0;
+    }
+    Frame request = {0};
+    const char *error = NULL;
+    int decoded = frame_decoder_next(&connection->decoder, &request, &error);
+    if (decoded < 0) {
+        uint64_t request_id = request.request_id;
+        frame_destroy(&request);
+        return http_error(server, connection, request_id, connection->decoder.http_status, error);
+    }
+    if (decoded == 0) {
+        if (connection->decoder.header_length > 0 && connection->body_started_ms == 0) {
+            connection->body_started_ms = monotonic_ms();
+        }
+        return 0;
+    }
+    connection->in_flight = true;
+    connection->close_after_response = request.http_close;
+    connection->received_ms = 0;
+    connection->body_started_ms = 0;
+    int result = process_frame(server, connection->id, connection, &request);
+    frame_destroy(&request);
+    return result;
+}
+
+static int read_requests(Server *server, Connection *connection)
 {
     unsigned char bytes[16384];
-    for (unsigned read_count = 0; read_count < 4; ++read_count) {
+    for (unsigned read_count = 0; read_count < 4 && !connection->in_flight; ++read_count) {
         const ssize_t count = recv(connection->socket_fd, bytes, sizeof(bytes), 0);
         if (count == 0) {
             errno = ECONNRESET;
@@ -221,37 +313,22 @@ static int read_requests(Server *server, uint64_t connection_id, Connection *con
             if (errno == EINTR) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return 0;
-            }
-            return -1;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+        }
+        if (connection->received_ms == 0) {
+            connection->received_ms = monotonic_ms();
         }
         if (frame_decoder_append(&connection->decoder, bytes, (size_t)count) != 0) {
-            errno = ENOBUFS;
-            return -1;
+            return http_error(server, connection, 0, 413, "接收缓冲超过上限");
         }
-        while (true) {
-            Frame request = {0};
-            const char *decode_error = NULL;
-            const int decoded = frame_decoder_next(&connection->decoder, &request, &decode_error);
-            if (decoded == 0) {
-                break;
-            }
-            if (decoded < 0) {
-                errno = EPROTO;
-                return -1;
-            }
-            const int processed = process_frame(server, connection_id, connection, &request);
-            frame_destroy(&request);
-            if (processed != 0) {
-                return -1;
-            }
+        if (process_buffered(server, connection) != 0) {
+            return -1;
         }
     }
     return 0;
 }
 
-static int write_responses(Connection *connection)
+static int write_responses(Server *server, Connection *connection)
 {
     size_t budget = 65536U;
     while (connection->output_head != NULL && budget > 0) {
@@ -284,6 +361,17 @@ static int write_responses(Connection *connection)
             free(chunk->data);
             free(chunk);
             connection->output_offset = 0;
+        }
+    }
+    if (connection->output_head == NULL) {
+        if (connection->close_after_response) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        connection->in_flight = false;
+        if (!frame_decoder_empty(&connection->decoder)) {
+            connection->received_ms = monotonic_ms();
+            return process_buffered(server, connection);
         }
     }
     return 0;
@@ -518,25 +606,34 @@ static int server_run(Server *server)
     fflush(stdout);
     struct epoll_event events[64];
     while (true) {
-        if (agent_http_tasks_enabled()) {
-            for (size_t index = 0; index < server->options.max_connections; ++index) {
-                Connection *connection = &server->connections[index];
-                if (connection->socket_fd < 0) {
-                    continue;
+        for (size_t index = 0; index < server->options.max_connections; ++index) {
+            Connection *connection = &server->connections[index];
+            if (connection->socket_fd < 0) {
+                continue;
+            }
+            Frame expired = {0};
+            int state = task_bridge_expire(&connection->task, &expired, time(NULL));
+            if (state == 1) {
+                connection->expired_task_id = expired.request_id;
+            }
+            frame_destroy(&expired);
+            if (state < 0) {
+                remove_connection(server, index);
+                continue;
+            }
+            if (!connection->in_flight && connection->received_ms != 0) {
+                int64_t now = monotonic_ms();
+                bool body = connection->body_started_ms != 0;
+                int64_t start = body ? connection->body_started_ms : connection->received_ms;
+                if (now - start >= (body ? 30000 : 10000)) {
+                    if (http_error(server, connection, 0, 408, "HTTP报文接收超时") != 0
+                        || update_interest(server, connection) != 0) {
+                        remove_connection(server, index);
+                    }
                 }
-                Frame expired = {0};
-                int state = task_bridge_expire(&connection->task, &expired, time(NULL));
-                if (state < 0 || (state == 1 &&
-                    (queue_frame(server, connection, &expired) != 0 ||
-                     update_interest(server, connection) != 0))) {
-                    frame_destroy(&expired);
-                    remove_connection(server, index);
-                    continue;
-                }
-                frame_destroy(&expired);
             }
         }
-        int wait_ms = agent_http_tasks_enabled() ? 1000 : -1;
+        int wait_ms = 1000;
         const int event_count = epoll_wait(server->epoll_fd, events, 64, wait_ms);
         if (event_count < 0) {
             if (errno == EINTR) {
@@ -571,11 +668,12 @@ static int server_run(Server *server)
             if (failed) {
                 errno = ECONNRESET;
             }
-            if (!failed && (flags & EPOLLIN) != 0 && read_requests(server, id, connection) != 0) {
+            if (!failed && (flags & EPOLLIN) != 0 && read_requests(server, connection) != 0) {
                 failed = 1;
             }
             // 网络线程刚生成的 PONG 或拒绝响应可立即尝试发送，EAGAIN 时再等待 EPOLLOUT。
-            if (!failed && connection->output_head != NULL && write_responses(connection) != 0) {
+            if (!failed && connection->output_head != NULL
+                && write_responses(server, connection) != 0) {
                 failed = 1;
             }
             if (!failed) {
@@ -588,7 +686,7 @@ static int server_run(Server *server)
                 if (errno == ENOBUFS) {
                     reason = "发送缓冲达到上限";
                 } else if (errno == EPROTO) {
-                    reason = "协议帧或request_id非法";
+                    reason = "HTTP消息或request_id非法";
                 } else if (errno == ECONNRESET) {
                     reason = "连接断开";
                 } else {

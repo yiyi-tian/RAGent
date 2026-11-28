@@ -89,7 +89,8 @@ int main(int argc, char **argv)
             (char *)modes[i],
             NULL,
         };
-        int status = command_run(argv[0], arguments, 250, &cancelled, &result);
+        /* 为带内存检测的子进程启动留出时间，阻塞夹具仍会超过此期限。 */
+        int status = command_run(argv[0], arguments, 1000, &cancelled, &result);
         if (strcmp(modes[i], "--fail") == 0) {
             assert(status == -1 && result.exit_code == 7 && result.completed);
             assert(strcmp(result.code, "COMMAND_FAILED") == 0);

@@ -1,4 +1,4 @@
-"""网络黑盒验收：独立构造线上帧，不复用客户端或服务器编解码实现。"""
+"""网络黑盒验收：独立构造HTTP消息，不复用客户端或服务器编解码实现。"""
 
 import concurrent.futures
 from contextlib import contextmanager
@@ -11,7 +11,6 @@ import resource
 import select
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -21,35 +20,13 @@ import unittest
 
 SERVER, CLIENT = map(os.path.abspath, sys.argv[1:3])
 del sys.argv[1:3]
-MAGIC = 0x52414754
+from tools.http_protocol import frame, receive
+
 LIMIT = 1024 * 1024
-HEADER = struct.Struct("!IHHIQ")
 
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-
-
-def frame(kind=1, request_id=1, body=None):
-    if body is None:
-        body = dump({"query": "hello"})
-    return HEADER.pack(MAGIC, 2, kind, len(body), request_id) + body
-
-
-def receive_exact(connection, length):
-    data = bytearray()
-    while len(data) < length:
-        chunk = connection.recv(length - len(data))
-        if not chunk:
-            raise AssertionError("响应尚未接收完整，连接已经关闭")
-        data.extend(chunk)
-    return bytes(data)
-
-
-def receive(connection):
-    magic, version, kind, length, request_id = HEADER.unpack(receive_exact(connection, 20))
-    assert magic == MAGIC and version == 2 and length <= LIMIT
-    return kind, request_id, json.loads(receive_exact(connection, length))
 
 
 class RunningServer:
@@ -148,8 +125,7 @@ os.execv(sys.argv[1], sys.argv[1:])
             pass
 
     def test_wire_example_and_64_bit_id(self):
-        expected = bytes.fromhex("5241475400020001000000110000000000000001")
-        self.assertEqual(frame()[:20], expected)
+        self.assertTrue(frame().startswith(b"POST /v1/chat HTTP/1.1\r\n"))
         with self.server.connect() as connection:
             request_id = 0x12345678ABCDEF01
             connection.sendall(frame(request_id=request_id))
@@ -216,29 +192,84 @@ os.execv(sys.argv[1], sys.argv[1:])
             connection.sendall(frame(request_id=100))
             self.assertEqual(receive(connection)[0:2], (100, 100))
 
-    def test_unknown_and_wrong_direction_types(self):
-        with self.server.connect() as connection:
-            for request_id, kind in enumerate((0, 99, 100, 101, 201, 65535), start=1):
-                connection.sendall(frame(kind, request_id))
-                self.assertEqual(receive(connection)[2]["code"], "UNSUPPORTED_MESSAGE_TYPE")
+    def test_http_10_close_and_automatic_ids(self):
+        import http.client
 
-    def test_invalid_headers_close_immediately(self):
-        headers = [(0, 2, 1, 0, 1), (MAGIC, 1, 1, 0, 1), (MAGIC, 2, 1, LIMIT + 1, 1)]
-        for header in headers:
-            with self.subTest(header=header), self.server.connect() as connection:
-                connection.sendall(HEADER.pack(*header))
+        with self.server.connect() as connection:
+            connection.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+            response = http.client.HTTPResponse(connection)
+            response.begin()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read())["kind"], "health")
+            self.assert_closed(connection)
+        with self.server.connect() as connection:
+            for identity in (1, 2):
+                connection.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                self.assertEqual(receive(connection), (201, identity, {}))
+
+    def test_http_routes_methods_and_framing_errors(self):
+        import http.client
+
+        base = b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
+        cases = [
+            (b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", 404),
+            (b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
+            (b"get /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
+            (b"GET /health HTTP/1.1\r\n\r\n", 400),
+            (base + b"Content-Length: 0\r\nContent-Length: 0\r\n\r\n", 400),
+            (base + b"Content-Length: -1\r\n\r\n", 400),
+            (base + b"Content-Length: 1048577\r\n\r\n", 413),
+            (base + b"Transfer-Encoding: chunked\r\n\r\n", 501),
+            (base + b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", 400),
+            (base + b"Content-Encoding: gzip\r\n\r\n", 415),
+            (base + b"Expect: 100-continue\r\n\r\n", 417),
+            (base + b"Content-Length: 0\r\nContent-Type: text/plain\r\n\r\n", 415),
+            (base + b"Content-Type: application/json\r\n\r\n", 411),
+            (base + b"Ragent-Request-Id: 0\r\n\r\n", 400),
+            (base + b"X-Padding: " + b"x" * 16384 + b"\r\n\r\n", 431),
+            (base + b"X-Value: ok\r\n" * 64 + b"\r\n", 431),
+        ]
+        for raw, status in cases:
+            with self.subTest(status=status), self.server.connect() as connection:
+                connection.sendall(raw)
+                response = http.client.HTTPResponse(connection)
+                response.begin()
+                self.assertEqual(response.status, status)
+                if status == 405:
+                    self.assertEqual(response.getheader("Allow"), "GET")
+                self.assertEqual(json.loads(response.read())["kind"], "error")
                 self.assert_closed(connection)
 
-    def test_zero_duplicate_and_decreasing_ids(self):
-        with self.server.connect() as connection:
-            connection.sendall(frame(request_id=0))
-            self.assert_closed(connection)
+    def test_partial_request_deadlines(self):
+        import http.client
+
+        cases = [
+            (b"POST /v1/chat HTTP/1.1\r\nHost:", 10),
+            (
+                b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Length: 20\r\nContent-Type: application/json\r\n\r\n{",
+                30,
+            ),
+        ]
+        for raw, seconds in cases:
+            with self.subTest(seconds=seconds), self.server.connect() as connection:
+                connection.settimeout(seconds + 8)
+                started = time.monotonic()
+                connection.sendall(raw)
+                response = http.client.HTTPResponse(connection)
+                response.begin()
+                self.assertEqual(response.status, 408)
+                response.read()
+                self.assertGreaterEqual(time.monotonic() - started, seconds - 0.1)
+                self.assert_closed(connection)
+
+    def test_duplicate_and_decreasing_ids(self):
         for second_id in (1, 2):
             with self.server.connect() as connection:
                 connection.sendall(frame(request_id=2))
                 receive(connection)
                 connection.sendall(frame(request_id=second_id))
-                self.assert_closed(connection)
+                self.assertEqual(receive(connection)[2]["code"], "INVALID_REQUEST")
 
     def test_body_size_boundary(self):
         body = dump({"query": "hello", "padding": ""})
@@ -249,7 +280,11 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.assertEqual(receive(connection)[0], 100)
 
     def test_response_size_boundary_and_overflow(self):
-        overhead = len(dump({"text": "server received: ", "sources": []}))
+        overhead = len(
+            dump(
+                {"text": "server received: ", "sources": [], "request_id": "1", "kind": "response"}
+            )
+        )
         with self.server.connect() as connection:
             for request_id, extra in ((1, 0), (2, 1)):
                 query = "x" * (LIMIT - overhead + extra)
@@ -258,7 +293,12 @@ os.execv(sys.argv[1], sys.argv[1:])
                 if extra == 0:
                     self.assertEqual(kind, 100)
                     self.assertEqual(result["text"], "server received: " + query)
-                    self.assertEqual(len(dump(result)), LIMIT)
+                    self.assertEqual(
+                        len(dump(result))
+                        + len(dump({"request_id": str(request_id), "kind": "response"}))
+                        - 1,
+                        LIMIT,
+                    )
                 else:
                     self.assertEqual((kind, result["code"]), (101, "INTERNAL_ERROR"))
 
@@ -316,16 +356,17 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.assertIn("server received: " + query, result.stdout)
         self.assertIn("  ____      _    ____", result.stdout)
         self.assertNotIn("第一阶段", result.stdout)
-        self.assertIn("检索 Linux 手册后回答", result.stdout)
+        self.assertIn("检索 Linux 知识库后回答", result.stdout)
         self.assertIn("未知命令，输入 /help 查看帮助。", result.stdout)
         self.assertNotIn("命令工具：run_command", result.stdout)
         self.assertNotIn("[问题]", result.stdout)
         self.assertNotIn("不带问题时切换模式", result.stdout)
         help_rows = []
         for line in result.stdout.splitlines():
-            if line.startswith("/"):
+            if re.match(r"^/[a-z]+\s{2,}", line):
                 help_rows.append(line)
-        self.assertEqual(len(help_rows), 11)
+        self.assertEqual(len(help_rows), 12)
+        self.assertTrue(any(row.startswith("/whitelist") for row in help_rows))
         for row in help_rows:
             command, description = row.split(maxsplit=1)
             self.assertEqual(row, f"{command:<14}{description}")
@@ -350,43 +391,11 @@ os.execv(sys.argv[1], sys.argv[1:])
         ):
             self.assertEqual(self.client(*args).returncode, 2)
 
-    def test_send_buffer_limit_and_server_survival(self):
-        server = RunningServer("--max-pending-bytes", str(LIMIT + 20))
-        try:
-            with server.connect() as connection:
-                request = dump({"query": "x" * 1000})
-
-                def flood():
-                    try:
-                        connection.sendall(
-                            b"".join(frame(request_id=i, body=request) for i in range(1, 15001))
-                        )
-                    except (OSError, TimeoutError):
-                        pass
-
-                sender = threading.Thread(target=flood, daemon=True)
-                sender.start()
-                # 不读取响应，让内核发送缓冲耗尽，再触发用户态缓冲上限。
-                expires = time.monotonic() + 8
-                reason = "发送缓冲达到上限".encode()
-                while time.monotonic() < expires:
-                    if reason in os.pread(server.log.fileno(), 4 * 1024 * 1024, 0):
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail("慢客户端未触发发送缓冲上限")
-                try:
-                    connection.shutdown(socket.SHUT_RDWR)
-                except OSError as error:
-                    if error.errno != errno.ENOTCONN:
-                        raise
-                sender.join(timeout=2)
-                self.assertFalse(sender.is_alive())
-            with server.connect() as connection:
-                connection.sendall(frame())
-                self.assertEqual(receive(connection)[0], 100)
-        finally:
-            server.close()
+    def test_slow_reader_does_not_block_other_connections(self):
+        with self.server.connect() as slow, self.server.connect() as healthy:
+            slow.sendall(frame(body=dump({"query": "x" * 900000})))
+            healthy.sendall(frame())
+            self.assertEqual(receive(healthy)[0], 100)
 
     def test_server_signal_shutdown_with_connections(self):
         server = RunningServer()

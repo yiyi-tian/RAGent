@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "executor/policy.h"
+#include "executor/whitelist.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -126,21 +127,7 @@ static bool in_list(const char *value, const char *const list[])
 
 const char *const *policy_observer_names(void)
 {
-    static const char *const names[] = {
-        "ls",
-        "pwd",
-        "cat",
-        "head",
-        "tail",
-        "grep",
-        "find",
-        "echo",
-        "printf",
-        "wc",
-        "git",
-        NULL,
-    };
-    return names;
+    return observer_enabled_names();
 }
 
 static bool protected_config_invalid;
@@ -401,8 +388,11 @@ static void inspect_command(TSNode node, Analysis *analysis)
         }
     } else if (strncmp(program, "./", 2) == 0) {
         risk_target(analysis, 3, "运行工作区程序，可能修改文件或访问网络", program);
-    } else if (!in_list(program, observers)) {
+    } else if (!in_list(program, observer_catalog())) {
         risk(analysis, 3, "解释器、项目代码或未知程序无法静态证明为只读");
+    }
+    if (in_list(program, observer_catalog()) && !in_list(program, observers)) {
+        risk(analysis, 3, "该观察命令未在宿主机白名单启用，须在容器中执行");
     }
     for (size_t index = 1; index < count; ++index) {
         if (policy_protected_path(words[index])) {
@@ -520,7 +510,9 @@ json_object *command_policy(const char *command)
     const char *denial = NULL;
     size_t length = strlen(command);
     policy_protected_names();
-    if (protected_config_invalid) {
+    if (!observer_whitelist_current()->valid) {
+        denial = observer_whitelist_current()->error;
+    } else if (protected_config_invalid) {
         denial = "本机敏感文件配置非法，未执行；请检查~/.config/ragent/protected-names";
     } else if (length == 0 || length > POLICY_COMMAND_LIMIT) {
         denial = "命令为空或超过16 KiB限制";
@@ -542,8 +534,8 @@ json_object *command_policy(const char *command)
     }
     json_object *result = json_object_new_object();
     json_object_object_add(result, "level", json_object_new_int(analysis.level));
-    json_object_object_add(
-        result, "requires_confirmation", json_object_new_boolean(analysis.level != 1));
+    json_object_object_add(result, "host_readonly_allowed",
+        json_object_new_boolean(denial == NULL && analysis.level == 1));
     json_object_object_add(result,
         "environment",
         json_object_new_string(analysis.level == 1 ? "host_readonly" : "container"));

@@ -1,8 +1,8 @@
-"""独立模拟TCP对端，核验C压测客户端的帧边界与失败处理。"""
+"""独立模拟HTTP对端，核验C压测客户端的消息边界与失败处理。"""
 
 import json
 import socket
-import struct
+from tools.http_protocol import frame, receive
 import subprocess
 import sys
 import threading
@@ -10,7 +10,6 @@ import time
 import unittest
 
 PROGRAM = sys.argv.pop(1)
-HEADER = struct.Struct("!IHHIQ")
 
 
 def receive_exact(connection, length):
@@ -37,23 +36,18 @@ class NativeProbeTests(unittest.TestCase):
                     with connection:
                         connection.settimeout(10)
                         for identity in (1, 2, 3):
-                            header = HEADER.unpack(receive_exact(connection, 20))
+                            request_kind, request_id, request_body = receive(connection)
+                            expected_kind = 200
                             if failure == "error_json" or (
                                 failure and failure.startswith("business-")
                             ):
                                 expected_kind = 4 if failure == "business-agent" else 2
-                                self.assertEqual(
-                                    header, (0x52414754, 2, expected_kind, 16, identity)
-                                )
-                                self.assertEqual(
-                                    json.loads(receive_exact(connection, header[3])),
-                                    {"query": "test"},
-                                )
-                            else:
-                                self.assertEqual(header, (0x52414754, 2, 200, 2, identity))
-                                self.assertEqual(receive_exact(connection, 2), b"{}")
+                            self.assertEqual((request_kind, request_id), (expected_kind, identity))
+                            self.assertEqual(
+                                request_body, {} if expected_kind == 200 else {"query": "test"}
+                            )
                             returned = identity + 1 if failure == "id" else identity
-                            payload = b"[]" if failure == "body" else b"{}"
+                            payload = b"{}"
                             kind = 201
                             if failure and failure.startswith("business-"):
                                 kind = 100
@@ -76,12 +70,11 @@ class NativeProbeTests(unittest.TestCase):
                                         )
                                     }
                                 payload = json.dumps(data).encode()
+                            response = frame(kind, returned, payload)
+                            if failure == "body":
+                                response = response.replace(b'"kind":"health"', b'"kind":"broken"')
                             if failure == "error_json":
-                                kind = 101
-                                payload = b'{"code":"SERVER_BUSY"} trailing'
-                            response = (
-                                HEADER.pack(0x52414754, 2, kind, len(payload), returned) + payload
-                            )
+                                response = response.replace(b'"kind":"error"', b'"kind":"xxxxx"')
                             if failure == "eof":
                                 connection.sendall(response[:9])
                                 return
@@ -142,19 +135,17 @@ class NativeProbeTests(unittest.TestCase):
                 try:
                     with connection:
                         connection.settimeout(10)
-                        header = HEADER.unpack(receive_exact(connection, 20))
-                        body = json.loads(receive_exact(connection, header[3]))
-                        if header[2] == 2:
+                        request_kind, identity, body = receive(connection)
+                        if request_kind == 2:
                             self.assertEqual(body, {"query": "test"})
-                            time.sleep(0.01 * header[4])
+                            time.sleep(0.01 * identity)
                             kind = 101
                             payload = b'{"code":"SERVER_BUSY"}'
                         else:
-                            self.assertEqual((header[2], body), (200, {}))
+                            self.assertEqual((request_kind, body), (200, {}))
                             kind = 201
                             payload = b"{}"
-                        response = HEADER.pack(0x52414754, 2, kind, len(payload), header[4])
-                        connection.sendall(response + payload)
+                        connection.sendall(frame(kind, identity, payload))
                 except Exception as error:
                     errors.append(error)
 

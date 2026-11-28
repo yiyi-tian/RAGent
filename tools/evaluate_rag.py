@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from rag.search import search_linux_manual
+from rag.document_store import configured_document_store
 from rag.services import ServiceError, configured_services
 
 
@@ -35,6 +36,8 @@ def load_dataset(path):
         ):
             raise ValueError("每个问题应标注一个来源，或为空表示无对应资料")
         ids.add(identity)
+        if "source_type" in case and case["source_type"] not in ("man", "pdf", "markdown"):
+            raise ValueError("source_type须为man、pdf或markdown")
     return dataset, hashlib.sha256(raw).hexdigest()
 
 
@@ -47,6 +50,7 @@ def evaluate(dataset, search):
     reciprocal_sum = 0.0
     failures = 0
     negatives = 0
+    evidence_hits = 0
     for case in dataset["cases"]:
         expected = case["expected_sources"]
         positive_count += bool(expected)
@@ -61,6 +65,7 @@ def evaluate(dataset, search):
                     "score": m["score"],
                     "section": m.get("section", ""),
                     "excerpt": m["text"][:160],
+                    "source_type": m.get("document_type", "man"),
                 }
                 for m in matches
             ]
@@ -70,10 +75,22 @@ def evaluate(dataset, search):
             row["results"] = []
             row["error"] = type(error).__name__
             failures += 1
+        evidence_hit = any(item["source"] in expected for item in row["results"])
+        evidence_hits += bool(expected) and evidence_hit
+        row["joint_evidence_hit"] = evidence_hit
+        ranked = row["results"]
+        if "source_type" in case:
+            row["source_type"] = case["source_type"]
+            ranked = []
+            for item in row["results"]:
+                if case["source_type"] == "man":
+                    included = item["source_type"] == "man"
+                else:
+                    included = item["source_type"] in ("pdf", "markdown")
+                if included:
+                    ranked.append(item)
         ranks = [
-            index
-            for index, item in enumerate(row["results"], start=1)
-            if item["source"] in expected
+            index for index, item in enumerate(ranked[:5], start=1) if item["source"] in expected
         ]
         rank = ranks[0] if ranks else None
         row["first_source_rank"] = rank
@@ -92,22 +109,45 @@ def evaluate(dataset, search):
         "source_top1_rate": top_one / positive_count if positive_count else None,
         "source_hit_at_5_rate": hit_five / positive_count if positive_count else None,
         "source_mrr_at_5": reciprocal_sum / positive_count if positive_count else None,
+        "joint_evidence_hit": evidence_hits,
+        "joint_evidence_hit_rate": evidence_hits / positive_count if positive_count else None,
     }
-    return {"summary": summary, "cases": results}
+    groups = {}
+    for kind in ("man", "pdf", "markdown"):
+        positive = [
+            row for row in results if row.get("source_type") == kind and row["expected_sources"]
+        ]
+        if positive:
+            hits = sum(row["first_source_rank"] is not None for row in positive)
+            groups[kind] = {
+                "positive": len(positive),
+                "source_hit_at_5": hits,
+                "source_hit_at_5_rate": hits / len(positive),
+            }
+    return {"summary": summary, "groups": groups, "cases": results}
 
 
 def main():
     parser = argparse.ArgumentParser(description="Linux 手册来源级检索评测")
     parser.add_argument("--dataset", default="tests/rag/evaluation_v1.json")
     parser.add_argument("--output", help="将报告写入指定文件；不覆盖已有文件")
+    parser.add_argument(
+        "--documents", action="store_true", help="联合检索；评测问题须标注source_type"
+    )
     args = parser.parse_args()
     try:
         dataset, digest = load_dataset(args.dataset)
         if args.output and Path(args.output).exists():
             raise FileExistsError("报告文件已存在")
         embedding, store = configured_services()
+        documents = None
+        if args.documents:
+            if any("source_type" not in case for case in dataset["cases"]):
+                raise ValueError("联合评测每个问题须标注source_type")
+            documents = configured_document_store(embedding, store)
         report = evaluate(
-            dataset, lambda query, limit: search_linux_manual(query, embedding, store, limit)
+            dataset,
+            lambda query, limit: search_linux_manual(query, embedding, store, limit, documents),
         )
         report.update(
             {
@@ -117,6 +157,8 @@ def main():
                 "collection": store.url.rsplit("/", 1)[-1],
                 "created_at_utc": datetime.now(timezone.utc).isoformat(),
                 "limit": 5,
+                "joint_evidence_limit": 10 if documents is not None else 5,
+                "metric_scope": "per-source-type" if documents is not None else "manual",
             }
         )
         text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"

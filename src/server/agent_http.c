@@ -240,7 +240,8 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
     json_object *kind = result == NULL ? NULL : json_object_object_get(result, "kind");
     bool proposal = tasks_enabled && http_status == 200 &&
         json_object_is_type(kind, json_type_string) &&
-        strcmp(json_object_get_string(kind), "command_proposal") == 0;
+        (strcmp(json_object_get_string(kind), "command_proposal") == 0
+            || strcmp(json_object_get_string(kind), "whitelist_proposal") == 0);
     bool failure = result && http_status >= 400 &&
                    json_object_object_get_ex(result, "code", &code) &&
                    json_object_is_type(code, json_type_string) &&
@@ -256,7 +257,8 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
     if (success || failure || proposal) {
         response->type = MESSAGE_ERROR;
         if (proposal) {
-            response->type = MESSAGE_COMMAND_PROPOSAL;
+            response->type = strcmp(json_object_get_string(kind), "whitelist_proposal") == 0
+                ? MESSAGE_WHITELIST_PROPOSAL : MESSAGE_COMMAND_PROPOSAL;
         } else if (success) {
             response->type = MESSAGE_RESPONSE;
         }

@@ -24,6 +24,7 @@ typedef struct {
     bool retained;
     bool cancelled;
     bool revisions;
+    bool whitelist_management;
 } TaskBridge;
 
 /* 仅网络线程持有和调用；断连时释放。最多64个保留私有状态的续行任务，每个任务所有保留状态合计512 KiB。 */

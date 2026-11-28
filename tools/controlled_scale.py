@@ -1,5 +1,6 @@
 """真实 C/Python/Qdrant 路径的规模演练；Embedding 和模型延迟受控，不调用云端。"""
 
+from tools.http_protocol import frame, receive_async
 import argparse
 import asyncio
 from collections import Counter
@@ -14,11 +15,11 @@ import threading
 import time
 
 from aiohttp import web
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragent.__main__ import create_app
 from ragent.retrieval import ManualRetriever
 from rag.services import configured_services
-from tools.benchmark_agent import HEADER, memory, percentile
+from tools.benchmark_agent import memory, percentile
 from tools.compare_rag import write_json
 from tools.diagnose_retrieval import cached_queries
 
@@ -63,12 +64,17 @@ class ControlledModel:
         if "search_linux_manual" in allowed and not any(
             isinstance(m, ToolMessage) for m in messages
         ):
+            query = ""
+            for message in messages:
+                if isinstance(message, HumanMessage):
+                    query = str(message.content)
+                    break
             return AIMessage(
                 content="",
                 tool_calls=[
                     {
                         "name": "search_linux_manual",
-                        "args": {"query": messages[0].content},
+                        "args": {"query": query},
                         "id": "lookup",
                     }
                 ],
@@ -77,10 +83,9 @@ class ControlledModel:
 
 
 async def receive(reader, identity):
-    magic, version, kind, length, returned = HEADER.unpack(await reader.readexactly(20))
-    if (magic, version, returned) != (0x52414754, 2, identity) or length > 1048576:
-        raise ValueError("响应帧非法")
-    data = json.loads(await reader.readexactly(length))
+    kind, returned, data = await receive_async(reader)
+    if returned != identity:
+        raise ValueError("HTTP响应ID非法")
     if kind == 101:
         return data["code"]
     if kind != 100 or not data.get("sources"):
@@ -212,9 +217,7 @@ async def main_async(args):
                             writers.append(writer)
                             body = json.dumps({"query": case["query"]}).encode()
                             mode = 2 if identity % 2 == 0 else 4
-                            writer.write(
-                                HEADER.pack(0x52414754, 2, mode, len(body), identity) + body
-                            )
+                            writer.write(frame(mode, identity, body))
                             await writer.drain()
                             row["code"] = await receive(reader, identity)
                     except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
