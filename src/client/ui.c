@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <unistd.h>
 
 static ClientUI *editing_ui;
@@ -163,8 +164,40 @@ static int input_event(void)
 {
     if (*editing_ui->interrupted) {
         rl_replace_line("", 0);
-        rl_done = 1;
+        /* 让Readline正常处理换行退出，避免在半个UTF-8字符处强行结束编辑。 */
+        rl_stuff_char('\n');
     }
+    return 0;
+}
+
+/* 排空Readline预读缓冲时以EOF代替实际终端读取，避免等待新的键盘输入。 */
+static int input_end(FILE *stream)
+{
+    (void)stream;
+    return EOF;
+}
+
+static int discard_input(void)
+{
+    int status;
+    do {
+        status = tcflush(STDIN_FILENO, TCIFLUSH);
+    } while (status != 0 && errno == EINTR);
+    if (status != 0) {
+        return -1;
+    }
+
+    /* clear_pending_input仅清单个待处理键，内部预读队列须通过公共读取接口排空。 */
+    rl_free_line_state();
+    rl_clear_pending_input();
+    rl_getc_func_t *reader = rl_getc_function;
+    rl_hook_func_t *event = rl_event_hook;
+    rl_getc_function = input_end;
+    rl_event_hook = NULL;
+    while (rl_read_key() != EOF) {
+    }
+    rl_getc_function = reader;
+    rl_event_hook = event;
     return 0;
 }
 
@@ -373,6 +406,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
     }
     char *line = NULL;
     size_t capacity = 0;
+    int input_status = 0;
     while (true) {
         ssize_t length;
         if (interactive) {
@@ -387,6 +421,11 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
                 free(line);
                 line = NULL;
                 clearerr(stdin);
+                if (discard_input() != 0) {
+                    fprintf(stderr, "清除终端输入失败：%s\n", strerror(errno));
+                    input_status = -1;
+                    break;
+                }
                 continue;
             }
             if (line == NULL) {
@@ -539,7 +578,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         rl_pre_input_hook = NULL;
         editing_ui = NULL;
     }
-    return 0;
+    return input_status;
 }
 
 char *client_ui_question(ClientUI *ui)

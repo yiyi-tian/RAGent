@@ -487,11 +487,39 @@ class ClientPeerTests(unittest.TestCase):
     def read_terminal(self, master, expected):
         output = bytearray()
         deadline = time.monotonic() + 5
-        while expected.encode() not in output:
+        while True:
+            if expected == "agent>":
+                # 编辑时的行内重绘也可能包含提示符，只接受新一行的完整提示符。
+                ready = re.search(rb"\r?\n(?:\x1b\[[0-9;]*m)*agent> ", output) is not None
+            else:
+                ready = expected.encode() in output
+            if ready:
+                break
             self.assertLess(time.monotonic(), deadline, output)
             if select.select([master], [], [], 0.1)[0]:
                 output.extend(os.read(master, 65536))
         return output.decode()
+
+    def test_interrupt_discards_queued_input_before_next_question(self):
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                process.send_signal(signal.SIGSTOP)
+                _, status = os.waitpid(process.pid, os.WUNTRACED)
+                self.assertTrue(os.WIFSTOPPED(status))
+                # 固定复现取消时文字尚在TTY队列、Readline还未读取的时序。
+                os.write(master, "不应发送的草稿".encode())
+                process.send_signal(signal.SIGINT)
+                process.send_signal(signal.SIGCONT)
+                self.read_terminal(master, "agent>")
+                os.write(master, "取消后的新问题\n".encode())
+                kind, identity, body = receive(connection)
+                self.assertEqual((kind, body), (4, {"query": "取消后的新问题"}))
+                connection.sendall(frame(100, identity, dump({"text": "已回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, b"/exit\n")
+                self.assertEqual(process.wait(timeout=5), 0)
 
     def test_interactive_unicode_editing_history_and_input_cancel(self):
         with self.interactive_peer() as (listener, master, process):
