@@ -9,7 +9,7 @@ C17 客户端通过HTTP连接C服务，Python LangChain Agent 编排模型与工
 
 以下命令从项目根目录执行，适用于 Ubuntu 24.04 amd64。需要 Python 3.11 以上、已启动的
 Docker Engine，以及可使用 sudo 和 `systemctl --user` 的普通用户。
-首次部署需联网下载依赖和构建镜像。
+首次部署需联网下载依赖和构建镜像。CMake 会自动准备下文列出的第三方 C 依赖。
 
 ### 1. 配置模型
 
@@ -138,6 +138,22 @@ Token仅统计对话模型，按本次会话累计（包含工具循环和追问
 CHAT可联网但不操作工作区，RAG只检索知识库；实际文件操作使用`/agent`或`/cmd`。
 当前日期和时间由服务端系统时钟提供，默认使用服务端时区；可在问题中明确指定其他时区。
 需要单次请求时可使用 `~/.local/bin/ragent --mode rag --query '如何列出隐藏文件？'`。
+
+## 第三方 C 依赖
+
+首次配置 CMake 时，会从 GitHub 下载固定版本的上游归档，校验 SHA-256 后解包到构建目录的
+`_deps/`。服务端部署、客户端安装和直接配置 CMake 使用同一机制。同一构建目录可复用依赖，
+日常启动直接使用已有程序。
+
+| 依赖 | 固定版本 | 用途 |
+|---|---|---|
+| tree-sitter | v0.25.10 | 语法解析运行时 |
+| tree-sitter-bash | v0.25.1 | Bash 解析器和扫描器 |
+| picohttpparser | `dd573d8fa9264c646a400e96ce9f07dea6f156e4` | 解析 HTTP 请求和响应头 |
+
+CMake 直接编译上游生成的 Bash 解析器，无需 Node.js。下载地址和校验值见
+[依赖配置](cmake/ThirdParty.cmake)。MIT 和 Unicode 许可及版权声明位于
+[第三方许可证](licenses/third-party/)，客户端安装时一并放入 `share/licenses/ragent/`。
 
 ## 配置与开发文档
 

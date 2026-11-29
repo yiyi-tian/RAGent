@@ -8,6 +8,13 @@ if ! command -v curl >/dev/null; then
     sudo apt-get update
     sudo apt-get install -y curl
 fi
+python_executable="$project_dir/.venv/bin/python"
+if [[ ! -x $python_executable ]]; then
+    python_executable=$(command -v python3)
+fi
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DPython3_EXECUTABLE="$python_executable"
+cmake --build build -j 2
 bash scripts/setup-sandbox.sh
 socket_path="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ragent-sandbox-docker.sock"
 control_group=$(systemctl --user show ragent-sandbox-docker.service -p ControlGroup --value)
@@ -45,14 +52,8 @@ printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status
 docker --host "unix://$socket_path" import \
     --change "LABEL org.ragent.base.sha256=$checksum" \
     "$archive" ragent-ubuntu-base:24.04.5 >/dev/null
-if [[ ! -f build/CMakeCache.txt ]]; then
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-        -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
-fi
-cmake --build build -j 2
 context=$(mktemp -d "$project_dir/artifacts/command-runtime/context-XXXXXX")
 trap 'rm -rf -- "$context"' EXIT
-cmake --build build --target ragent-launcher -j 2
 cp build/ragent-launcher "$context/"
 docker --host "unix://$socket_path" build \
     --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \

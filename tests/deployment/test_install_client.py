@@ -65,7 +65,11 @@ class ClientInstallTests(unittest.TestCase):
             import shutil
             import sys
 
-            target = Path(sys.argv[sys.argv.index("--prefix") + 1]) / "libexec/ragent"
+            prefix = Path(sys.argv[sys.argv.index("--prefix") + 1])
+            licenses = prefix / "share/licenses/ragent"
+            licenses.mkdir(parents=True)
+            (licenses / "tree-sitter.txt").write_text("MIT")
+            target = prefix / "libexec/ragent"
             target.mkdir(parents=True)
             source = Path(__file__).with_name("client-fixture")
             for name in ("agent", "ragent-observe", "ragent-policy", "ragent-reaper"):
@@ -96,6 +100,10 @@ class ClientInstallTests(unittest.TestCase):
             text=True,
         )
         return json.loads(result.stdout)
+
+    def test_installs_dependency_licenses(self):
+        license_file = self.prefix / "share/licenses/ragent/tree-sitter.txt"
+        self.assertEqual(license_file.read_text(), "MIT")
 
     def test_loads_only_proxy_and_preserves_workspace(self):
         result = self.run_client()

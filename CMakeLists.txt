@@ -17,8 +17,10 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(READLINE REQUIRED IMPORTED_TARGET readline)
 
-add_library(http-parser STATIC third_party/picohttpparser/picohttpparser.c)
-target_include_directories(http-parser PUBLIC third_party/picohttpparser)
+include(cmake/ThirdParty.cmake)
+
+add_library(http-parser STATIC "${picohttpparser_SOURCE_DIR}/picohttpparser.c")
+target_include_directories(http-parser PUBLIC "${picohttpparser_SOURCE_DIR}")
 add_library(agent-common src/protocol/protocol.c src/protocol/http.c src/net/socket.c)
 target_include_directories(agent-common PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(agent-common PUBLIC PkgConfig::JSONC PRIVATE http-parser)
@@ -51,11 +53,11 @@ add_library(command-runner src/executor/command.c)
 target_include_directories(command-runner PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_options(command-runner PRIVATE -Wall -Wextra -Wpedantic)
 add_library(shell-parser STATIC
-    third_party/tree-sitter/lib/src/lib.c
-    third_party/tree-sitter-bash/src/parser.c
-    third_party/tree-sitter-bash/src/scanner.c)
-target_include_directories(shell-parser PUBLIC third_party/tree-sitter/lib/include
-    PRIVATE third_party/tree-sitter/lib/src third_party/tree-sitter-bash/src)
+    "${tree_sitter_SOURCE_DIR}/lib/src/lib.c"
+    "${tree_sitter_bash_SOURCE_DIR}/src/parser.c"
+    "${tree_sitter_bash_SOURCE_DIR}/src/scanner.c")
+target_include_directories(shell-parser PUBLIC "${tree_sitter_SOURCE_DIR}/lib/include"
+    PRIVATE "${tree_sitter_SOURCE_DIR}/lib/src" "${tree_sitter_bash_SOURCE_DIR}/src")
 target_compile_definitions(shell-parser PRIVATE _DEFAULT_SOURCE)
 add_library(command-policy src/executor/policy.c src/executor/whitelist.c)
 target_include_directories(command-policy PUBLIC include)
@@ -192,3 +194,5 @@ endif()
 
 install(TARGETS agent ragent-observe ragent-policy ragent-reaper
     RUNTIME DESTINATION libexec/ragent)
+
+install(DIRECTORY licenses/third-party/ DESTINATION share/licenses/ragent)

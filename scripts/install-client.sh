@@ -8,13 +8,17 @@ if [[ $prefix != /* || $prefix == *$'\n'* || $prefix == *'"'* || $prefix == *'%'
     echo '安装路径必须是绝对路径，且不能含systemd控制字符。' >&2
     exit 1
 fi
-mkdir -p "$prefix/bin" "$prefix/libexec/ragent" "$HOME/.config/systemd/user"
+mkdir -p "$prefix/bin" "$prefix/libexec/ragent" "$prefix/share/licenses/ragent" \
+    "$HOME/.config/systemd/user"
 staging=$(mktemp -d "$prefix/libexec/.ragent-install-XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 cmake --install "$project_dir/build" --prefix "$staging"
 # 同一文件系统原子替换，正在运行的进程继续持有原inode，不覆盖已打开的ELF。
 for binary in agent ragent-observe ragent-policy ragent-reaper; do
     mv -f -- "$staging/libexec/ragent/$binary" "$prefix/libexec/ragent/$binary"
+done
+for license in "$staging"/share/licenses/ragent/*.txt; do
+    mv -f -- "$license" "$prefix/share/licenses/ragent/"
 done
 wrapper=$(mktemp "$prefix/bin/.ragent-XXXXXX")
 printf '#!/usr/bin/env bash\nset -euo pipefail\nenv_file=%q\nclient=%q\n' \
