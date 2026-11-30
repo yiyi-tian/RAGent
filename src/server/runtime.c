@@ -216,8 +216,7 @@ static int process_frame(Server *server, uint64_t connection_id, Connection *con
             return status;
         }
     }
-    if (request->type != MESSAGE_PING && request->type >= MESSAGE_CHAT_REQUEST &&
-        request->type <= MESSAGE_AGENT_REQUEST) {
+    if (request->type == MESSAGE_AGENT_REQUEST) {
         WorkItem item = {
             .connection_id = connection_id,
             .lifetime = connection->lifetime,

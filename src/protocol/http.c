@@ -12,9 +12,6 @@ static const struct {
     MessageType type;
     const char *path;
 } request_routes[] = {
-    {MESSAGE_CHAT_REQUEST, "/v1/chat"},
-    {MESSAGE_RAG_REQUEST, "/v1/rag"},
-    {MESSAGE_CMD_REQUEST, "/v1/cmd"},
     {MESSAGE_AGENT_REQUEST, "/v1/agent"},
     {MESSAGE_SESSION_OPEN, "/v1/session"},
     {MESSAGE_COMMAND_RESULT, "results"},

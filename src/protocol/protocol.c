@@ -204,8 +204,7 @@ static bool valid_history(json_object *history)
 
 int handle_fixed_request(const Frame *request, Frame *response)
 {
-    if (request->type != MESSAGE_CHAT_REQUEST && request->type != MESSAGE_RAG_REQUEST &&
-        request->type != MESSAGE_CMD_REQUEST && request->type != MESSAGE_AGENT_REQUEST &&
+    if (request->type != MESSAGE_AGENT_REQUEST &&
         request->type != MESSAGE_PING) {
         return frame_make_error(
             request->request_id, "UNSUPPORTED_MESSAGE_TYPE", "消息类型未知或方向不合法", response);

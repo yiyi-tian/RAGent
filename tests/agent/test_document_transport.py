@@ -149,14 +149,12 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
             self.server.terminate()
         await asyncio.wait_for(self.server.communicate(), 10)
 
-    async def client(self, query, mode="rag"):
+    async def client(self, query):
         program = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
         process = await asyncio.create_subprocess_exec(
             str(program),
             "--port",
             str(self.port),
-            "--mode",
-            mode,
             "--query",
             query,
             cwd=self.root,
@@ -179,9 +177,7 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         markdown = await self.client("mdkey00")
         self.assertIn("Markdown source fact", markdown)
         self.assertIn("guide.md，安装，行3", markdown)
-        agent = await self.client("mdkey00", "agent")
-        self.assertIn("Markdown source fact", agent)
-        self.assertNotIn("即将执行", agent)
+        self.assertNotIn("即将执行", markdown)
 
     async def test_updated_alias_is_visible_without_restart(self):
         self.assertIn("PDF source fact", await self.client("pdfkey00"))

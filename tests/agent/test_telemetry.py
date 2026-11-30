@@ -51,10 +51,9 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
 
             async def request(number):
                 response = await client.post(
-                    "/agent",
+                    "/tasks",
                     json={
                         "request_id": str(number),
-                        "mode": "chat",
                         "query": str(number),
                     },
                 )
@@ -78,10 +77,9 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
 
         async with TestClient(TestServer(create_app(model=FailedModel()))) as client:
             response = await client.post(
-                "/agent",
+                "/tasks",
                 json={
                     "request_id": "1",
-                    "mode": "chat",
                     "query": "测试",
                 },
             )

@@ -13,7 +13,6 @@ typedef struct {
     json_object *workspace;
     json_object *state;
     uint64_t request_id;
-    MessageType mode;
     char continuation[33];
     bool waiting;
     time_t touched;

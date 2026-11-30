@@ -13,7 +13,7 @@ static void submit(WorkerPool *pool, uint64_t id)
     const char *body = "{\"query\":\"hello\"}";
     WorkItem item = {0};
     item.connection_id = 3;
-    item.frame.type = MESSAGE_CHAT_REQUEST;
+    item.frame.type = MESSAGE_AGENT_REQUEST;
     item.frame.request_id = id;
     item.frame.body_length = strlen(body);
     item.frame.body = malloc(item.frame.body_length);

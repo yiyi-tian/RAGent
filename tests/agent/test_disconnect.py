@@ -52,7 +52,7 @@ class DisconnectTests(unittest.TestCase):
                         {
                             "port": 0,
                             "worker_threads": 1,
-                            "agent_url": f"http://127.0.0.1:{upstream.server_port}/agent",
+                            "agent_url": f"http://127.0.0.1:{upstream.server_port}/tasks",
                             "agent_timeout_ms": 10000,
                         }
                     )
@@ -69,15 +69,15 @@ class DisconnectTests(unittest.TestCase):
                     with socket.create_connection(("127.0.0.1", port), timeout=3) as first:
                         first.settimeout(3)
                         body = b'{"query":"blocked"}'
-                        first.sendall(frame(1, 1, body))
+                        first.sendall(frame(4, 1, body))
                         self.assertTrue(entered.wait(3))
                         body = b'{"query":"must-not-run"}'
-                        first.sendall(frame(1, 2, body))
+                        first.sendall(frame(4, 2, body))
                     started = time.monotonic()
                     with socket.create_connection(("127.0.0.1", port), timeout=3) as second:
                         second.settimeout(3)
                         body = b'{"query":"new"}'
-                        second.sendall(frame(1, 1, body))
+                        second.sendall(frame(4, 1, body))
                         kind, _, response = receive(second)
                         self.assertEqual(kind, 100)
                         self.assertEqual(response["text"], "ok")

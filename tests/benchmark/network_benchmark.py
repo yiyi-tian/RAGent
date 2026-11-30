@@ -29,7 +29,7 @@ def worker(port, requests):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
         sock.settimeout(10)
         for request_id in range(1, requests + 1):
-            payload = frame(1, request_id, BODY)
+            payload = frame(4, request_id, BODY)
             start = time.monotonic()
             sock.sendall(payload)
             kind, returned_id, body = receive(sock)

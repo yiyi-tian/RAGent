@@ -30,7 +30,7 @@ from tools.performance_common import percentile
 
 REQUEST = contextvars.ContextVar("request", default="")
 QUERIES = {
-    "chat": "用中文简要解释 Linux 文件权限。",
+    "chat": "仅用中文简要解释 Linux 文件权限，无需检索知识库。",
     "rag": "如何列出目录中的隐藏文件？",
     "agent": "请调用 Linux 手册检索工具，说明如何修改用户密码。",
 }
@@ -261,7 +261,7 @@ async def measure(args):
     @web.middleware
     async def correlate(request, handler):
         nonlocal completions, errors, streak
-        if request.method != "POST" or request.path != "/agent":
+        if request.method != "POST" or request.path != "/tasks":
             return await handler(request)
         data = await request.json()
         token = REQUEST.set(data["request_id"])
@@ -269,10 +269,11 @@ async def measure(args):
             response = await handler(request)
             completions += 1
             failed = response.status >= 400
-            if response.status == 200 and data["mode"] != "chat":
+            if response.status == 200 and bool(data.get("query")):
                 payload = json.loads(response.body)
                 failed = (
-                    not payload.get("sources")
+                    (data.get("query") != QUERIES["chat"] and not payload.get("sources"))
+                    or payload.get("status") == "incomplete"
                     or any(action["status"] != "success" for action in payload.get("actions", []))
                     or payload.get("text", "").startswith(("请求超时", "达到工具"))
                 )
@@ -311,7 +312,7 @@ async def measure(args):
                         {
                             "port": 0,
                             "worker_threads": workers,
-                            "agent_url": f"http://127.0.0.1:{python_port}/agent",
+                            "agent_url": f"http://127.0.0.1:{python_port}/tasks",
                             "agent_timeout_ms": 125000,
                         }
                     )
@@ -388,8 +389,7 @@ async def measure(args):
                                         else ("rag" if request_id % 2 == 0 else "agent")
                                     )
                                     row["mode"] = request_mode
-                                    kind = {"chat": 1, "rag": 2, "agent": 4}[request_mode]
-                                    writer.write(frame(kind, request_id, body))
+                                    writer.write(frame(4, request_id, body))
                                     await writer.drain()
                                     start_line, headers, raw = await read_http_message(reader)
                                     kind, returned, payload = decode(start_line, headers, raw)
@@ -406,7 +406,7 @@ async def measure(args):
                                             for action in payload.get("actions", [])
                                         ) or payload["text"].startswith(("达到工具", "请求超时")):
                                             row["code"] = "PARTIAL"
-                                        if mode != "chat" and not payload.get("sources"):
+                                        if request_mode != "chat" and not payload.get("sources"):
                                             row["code"] = "NO_EVIDENCE"
                             except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError):
                                 row["code"] = "IO_ERROR"
@@ -446,7 +446,7 @@ async def measure(args):
                                         {"kind": 4, "query": "请检索 Linux 手册后回答：" + query}
                                     )
                                 if mode in ("mixed", "rag"):
-                                    requests.append({"kind": 2, "query": query})
+                                    requests.append({"kind": 4, "query": query})
                             native = await asyncio.create_subprocess_exec(
                                 "build/socket-probe",
                                 stdin=asyncio.subprocess.PIPE,
@@ -723,8 +723,8 @@ def main():
     )
     parser.add_argument("--io-confirm", action="store_true", help="小样本确认独立检索线程池")
     parser.add_argument("--confirm-count", type=int, default=16, help="检索线程确认的请求数")
-    parser.add_argument("--confirm-chat", action="store_true", help="仅复测 4/4 与 8/8 CHAT 配置")
-    parser.add_argument("--chat-only", action="store_true", help="只测 CHAT，不访问检索服务")
+    parser.add_argument("--confirm-chat", action="store_true", help="仅复测 4/4 与 8/8 对话负载")
+    parser.add_argument("--chat-only", action="store_true", help="仅发送对话型 Agent 请求")
     parser.add_argument("--server", default="build/agent-server")
     parser.add_argument("--output", required=True)
     parser.add_argument("--target", action="store_true")

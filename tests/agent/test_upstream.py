@@ -66,7 +66,7 @@ class UpstreamTests(unittest.TestCase):
             json.dump(
                 {
                     "port": port,
-                    "agent_url": f"http://127.0.0.1:{upstream_port}/agent",
+                    "agent_url": f"http://127.0.0.1:{upstream_port}/tasks",
                     "agent_timeout_ms": 100,
                 },
                 config,
@@ -89,7 +89,7 @@ class UpstreamTests(unittest.TestCase):
                     self.fail("C 服务启动超时")
                 with connection, connection.makefile("rb") as stream:
                     body = b'{"query":"test"}'
-                    connection.sendall(frame(1, 1, body))
+                    connection.sendall(frame(4, 1, body))
                     connection.sendall(frame(200, 2, b"{}"))
                     responses = {}
                     for _ in range(2):

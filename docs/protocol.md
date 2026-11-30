@@ -6,27 +6,27 @@ Python Agent内部HTTP接口见[模块接口](module-interfaces.md)。
 
 ## 接口
 
+业务请求统一发送至 `POST /v1/agent`。已移除的模式路由返回 HTTP 404，旧调用方需更新请求路径。
+未登记工作区的连接可对话、联网或检索，命令提案需要先登记工作区。
+
 | 方法与路径 | 内部业务消息 | 作用 |
 |---|---|---|
 | GET /health | PING / PONG | C服务存活与缓存模型配置 |
 | POST /v1/session | SESSION_OPEN / SESSION_READY | 工作区登记与能力协商 |
-| POST /v1/chat | CHAT_REQUEST | 无本地工具对话 |
-| POST /v1/rag | RAG_REQUEST | 知识库问答 |
-| POST /v1/cmd | CMD_REQUEST | 命令任务 |
-| POST /v1/agent | AGENT_REQUEST | 默认综合模式 |
+| POST /v1/agent | AGENT_REQUEST | 对话、检索及受控命令任务 |
 | POST /v1/tasks/{id}/results | COMMAND_RESULT | 执行结果与任务续行 |
 | POST /v1/tasks/{id}/question | COMMAND_QUESTION | 确认前追问、查证与修改方案 |
 | POST /v1/tasks/{id}/heartbeat | TASK_HEARTBEAT / TASK_STATUS | 校验任务与续期 |
 | POST /v1/tasks/{id}/cancel | TASK_CANCEL | 取消整个任务 |
 
-表中的大写名称仅供实现描述，不作为数字类型在线上传输。请求由路由决定模式。
+表中的大写名称仅供实现描述，不作为数字类型在线上传输。路由决定请求类型。
 可选头部`Ragent-Request-Id`为正十进制64位整数；未提供时服务端按连接递增分配。
 官方客户端提供该头部，新请求ID递增，续行使用原任务ID，路径与头部必须一致。
 会话和工作区绑定连接；续行还须携带当前一次性continuation令牌，不允许跨连接使用。
 
 ```bash
 curl -H 'Content-Type: application/json' \
-  -d '{"query":"什么是epoll？"}' http://127.0.0.1:9000/v1/chat
+  -d '{"query":"什么是epoll？"}' http://127.0.0.1:9000/v1/agent
 ```
 
 所有响应为JSON对象，保留业务字段，并包含字符串`request_id`与`kind`。
@@ -70,7 +70,7 @@ HTTP/1.1默认keep-alive，HTTP/1.0默认close，遵守Connection设置。
 
 ### 业务请求
 
-CHAT_REQUEST、RAG_REQUEST、CMD_REQUEST、AGENT_REQUEST共用：
+AGENT_REQUEST 使用：
 
 ```json
 {
@@ -106,7 +106,7 @@ RESPONSE统一包含text字符串和sources数组：
 }
 ```
 
-CHAT、CMD 及固定响应的 sources 为空。RAG 和执行检索的 AGENT 返回来源，形状如下：
+执行检索的 Agent 返回来源，否则 sources 为空。形状如下：
 
 ```json
 {
@@ -133,7 +133,7 @@ score为对应来源检索器的分数，两个来源的数值不可直接比较
 工具调用；模拟诊断明确标注模拟性质。模型内部消息不通过HTTP返回。
 达到调用限制或总时限时，部分响应须明确未完成状态，不能将工具失败伪报为成功。
 
-编码后的响应也必须满足1 MiB限制。不能截断已编码JSON；结果过大且业务层未预先限制时，返回小体积INTERNAL_ERROR。CMD输出超限使用专用错误码。
+编码后的响应也必须满足1 MiB限制。不能截断已编码JSON；结果过大且业务层未预先限制时，返回小体积INTERNAL_ERROR。命令输出超限使用专用错误码。
 
 ### 可选模型统计
 
@@ -200,7 +200,7 @@ code用于程序判断，message用于展示，不应解析message文字；messa
 ## 7. 命令提案与续行
 
 客户端先发送SESSION_OPEN：`{"name":"my-project","revisions":true}`，服务端返回SESSION_READY。
-名称仅用于显示，不是远程可选择的宿主机路径。CMD/AGENT初始请求仍为query对象。
+名称仅用于显示，不是远程可选择的宿主机路径。Agent 初始请求仍为query对象。
 COMMAND_PROPOSAL与初始请求使用相同request_id，例如：
 
 ```json
@@ -278,9 +278,9 @@ SESSION_OPEN可携带`whitelist_management: true`，SESSION_READY回显该能力
 未声明能力的连接不提供管理工具，也不接收管理提案；本地直接`/whitelist`管理不依赖服务端支持。
 公开业务工具仍为检索和命令执行，manage_whitelist为独立内部控制，不解释为Shell命令。
 
-支持能力的CMD/AGENT请求可带`intent: "whitelist_management"`，对应`/whitelist 自然语言`，
-该任务只允许管理控制，客户端也拒绝其中的Shell提案。普通AGENT/CMD对话可调用管理控制；
-CHAT/RAG不因此获得本地操作权限，用户仍可使用显式的本地`/whitelist`入口。
+支持该能力的 Agent 请求可带`intent: "whitelist_management"`，对应`/whitelist 自然语言`，
+该任务只允许管理控制，客户端也拒绝其中的Shell提案。普通 Agent 对话可调用管理控制；
+未登记工作区的请求没有本地操作权限，用户仍可使用显式的本地`/whitelist`入口。
 
 管理提案使用独立的`kind=whitelist_proposal`，例如：
 

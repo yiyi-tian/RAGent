@@ -6,9 +6,6 @@ from typing import Any
 
 LIMIT = 1024 * 1024
 ROUTES = {
-    1: "/v1/chat",
-    2: "/v1/rag",
-    3: "/v1/cmd",
     4: "/v1/agent",
     7: "/v1/session",
     200: "/health",
@@ -26,7 +23,7 @@ KINDS = {
 }
 
 
-def frame(kind=1, request_id=1, body=None):
+def frame(kind=4, request_id=1, body=None):
     if body is None:
         body = b'{"query":"hello"}'
     if kind in KINDS:

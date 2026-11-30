@@ -64,14 +64,10 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
             raise ServiceError("受控故障")
 
         async with TestClient(TestServer(create_app(unavailable))) as client:
-            response = await client.post("/agent", data="invalid")
+            response = await client.post("/tasks", data="invalid")
             self.assertEqual(response.status, 400)
-            response = await client.post(
-                "/agent", json={"request_id": "1", "mode": "rag", "query": "查询"}
-            )
-            self.assertEqual(response.status, 502)
-            self.assertEqual((await response.json())["code"], "UPSTREAM_UNAVAILABLE")
-            response = await client.post(
-                "/agent", json={"request_id": "2", "mode": "chat", "query": "查询"}
-            )
+            response = await client.post("/tasks", json={"request_id": "1", "query": "查询"})
             self.assertEqual(response.status, 200)
+            result = await response.json()
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["actions"][0]["status"], "failed")

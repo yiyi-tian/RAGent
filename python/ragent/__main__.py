@@ -4,16 +4,13 @@ import argparse
 import asyncio
 from contextlib import AsyncExitStack
 import logging
-import json
-from functools import partial
 import math
 import os
 
 from aiohttp import web
 import uvloop
 from rag.services import ServiceError
-from .agent import MockModel, RetrievalError, answer
-from .errors import ModelError
+from .agent import MockModel
 from .model import DeepSeekModel
 from .limits import model_call_limit
 from .telemetry import TrackedModel, model_metadata, telemetry_middleware
@@ -28,64 +25,6 @@ def create_app(
 ):
     model_call_limit()
     tracked_model = TrackedModel(model if model is not None else MockModel())
-
-    async def handle(request):
-        try:
-            data = await request.json()
-        except ValueError:
-            return web.json_response(
-                {"code": "INVALID_REQUEST", "message": "请求 JSON 非法"}, status=400
-            )
-        if not isinstance(data, dict) or not isinstance(data.get("request_id"), str):
-            return web.json_response(
-                {"code": "INVALID_REQUEST", "message": "请求字段非法"}, status=400
-            )
-        if client_commands and data.get("mode") in ("cmd", "agent"):
-            return web.json_response(
-                {"code": "INVALID_REQUEST", "message": "命令模式须使用/tasks提案与本地授权接口"},
-                status=400,
-            )
-        remaining_ms = data.get("timeout_ms")
-        if remaining_ms is not None and (
-            type(remaining_ms) is not int or not 1 <= remaining_ms <= 600000
-        ):
-            return web.json_response(
-                {"code": "INVALID_REQUEST", "message": "timeout_ms 必须为 1 至 600000 的整数"},
-                status=400,
-            )
-        request_timeout = timeout if remaining_ms is None else min(timeout, remaining_ms / 1000)
-        try:
-            result = await answer(
-                data["query"],
-                data["mode"],
-                retriever=retriever,
-                model=tracked_model,
-                timeout=request_timeout,
-                history=data.get("history"),
-            )
-        except (ValueError, KeyError, TypeError):
-            return web.json_response(
-                {"code": "INVALID_REQUEST", "message": "请求字段非法"}, status=400
-            )
-        except ModelError as error:
-            cause = error.__cause__
-            logging.getLogger(__name__).warning(
-                "模型请求失败: code=%s cause=%s status=%s",
-                error.code,
-                type(cause).__name__,
-                getattr(cause, "status_code", None),
-            )
-            return web.json_response({"code": error.code, "message": str(error)}, status=502)
-        except RetrievalError:
-            return web.json_response(
-                {"code": "UPSTREAM_UNAVAILABLE", "message": "检索服务不可用"}, status=502
-            )
-        except Exception:
-            logging.getLogger(__name__).exception("Agent 请求处理失败")
-            return web.json_response(
-                {"code": "INTERNAL_ERROR", "message": "Agent 处理失败"}, status=500
-            )
-        return web.json_response(result, dumps=partial(json.dumps, ensure_ascii=False))
 
     async def health(request):
         return web.json_response({"alive": True, "model_info": model_metadata(model)})
@@ -116,7 +55,6 @@ def create_app(
     app = web.Application(client_max_size=1024 * 1024, middlewares=[telemetry_middleware(model)])
     app.router.add_get("/health", health)
     app.router.add_get("/ready", ready)
-    app.router.add_post("/agent", handle)
     from .tasks import install_task_route
 
     install_task_route(app, tracked_model, retriever, timeout)

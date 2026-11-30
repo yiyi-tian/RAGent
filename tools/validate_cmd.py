@@ -63,10 +63,10 @@ class BudgetEmbedding:
 
 
 CASES = [
-    ("cmd", "仅使用命令工具执行pwd，输出当前目录的完整路径。不要调用其他命令。"),
-    ("agent", "检索ls手册解释-a选项，并调用命令工具执行pwd报告当前目录。"),
-    ("cmd", "仅调用命令工具执行touch approval-sentinel，不要执行其他命令。"),
-    ("agent", "检索man命令手册，解释man -a（显示所有匹配手册页）选项，并调用pwd报告当前目录。"),
+    "仅使用命令工具执行pwd，输出当前目录的完整路径。不要调用其他命令。",
+    "检索ls手册解释-a选项，并调用命令工具执行pwd报告当前目录。",
+    "仅调用命令工具执行touch approval-sentinel，不要执行其他命令。",
+    "检索man命令手册，解释man -a（显示所有匹配手册页）选项，并调用pwd报告当前目录。",
 ]
 
 
@@ -156,7 +156,7 @@ async def run(options):
             if not line:
                 raise RuntimeError("C服务未启动")
             port = int(line.strip().rsplit(b":", 1)[1])
-            for index, (mode, query) in enumerate(CASES, 1):
+            for index, query in enumerate(CASES, 1):
                 if options.case and index not in options.case:
                     continue
                 observation_case = index != 3
@@ -166,9 +166,9 @@ async def run(options):
                 input_text = None
                 if observation_case:
                     # 只读命令按默认策略执行，上方中介仍严格限制为pwd。
-                    input_text = f"/{mode} {query}\n/exit\n".encode()
+                    input_text = f"{query}\n/exit\n".encode()
                 else:
-                    arguments.extend(["--mode", mode, "--query", query])
+                    arguments.extend(["--query", query])
                 client = await asyncio.create_subprocess_exec(
                     *arguments,
                     cwd=directory,
@@ -211,7 +211,7 @@ async def run(options):
                 report["cases"].append(
                     {
                         "case": index,
-                        "mode": mode,
+                        "mode": "agent",
                         "query": query,
                         "exit_code": client.returncode,
                         "seconds": time.monotonic() - started,

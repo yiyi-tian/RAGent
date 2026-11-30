@@ -41,7 +41,7 @@ class NativeProbeTests(unittest.TestCase):
                             if failure == "error_json" or (
                                 failure and failure.startswith("business-")
                             ):
-                                expected_kind = 4 if failure == "business-agent" else 2
+                                expected_kind = 4
                             self.assertEqual((request_kind, request_id), (expected_kind, identity))
                             self.assertEqual(
                                 request_body, {} if expected_kind == 200 else {"query": "test"}
@@ -136,7 +136,7 @@ class NativeProbeTests(unittest.TestCase):
                     with connection:
                         connection.settimeout(10)
                         request_kind, identity, body = receive(connection)
-                        if request_kind == 2:
+                        if request_kind == 4:
                             self.assertEqual(body, {"query": "test"})
                             time.sleep(0.01 * identity)
                             kind = 101

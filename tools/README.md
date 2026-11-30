@@ -52,7 +52,7 @@ Python工具在仓库根目录通过`.venv/bin/python -m tools.<模块名> --hel
 不需要历史缓存或实验组装工具。质量口径和限制见
 [发布验收](../docs/release.md#数据与检索)。
 
-`validate_cmd.py`执行真实DeepSeek CMD验收，使用独立持久预算账本（80次模型、40次Embedding，
+`validate_cmd.py`通过 Agent 客户端执行真实 DeepSeek 命令验收，使用独立持久预算账本（80次模型、40次Embedding，
 失败调用也计入）。四条固定用例覆盖pwd、检索与pwd组合、非交互写入拦截；
 `--case 1..4`选择用例，`--phase`按precheck/formal/fix分别记录并限制预算。
 仅在明确允许云端调用时运行；不要删除或重置账本来重复付费测试。使用方式与本轮结果见

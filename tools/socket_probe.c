@@ -189,11 +189,9 @@ static int prepare(Peer *peer, unsigned kind, uint64_t identity, const char *bod
     peer->body = NULL;
     peer->capacity = 0;
     char header[512];
-    const char *path = "/v1/rag";
+    const char *path = "/v1/agent";
     if (kind == 200) {
         path = "/health";
-    } else if (kind == 4) {
-        path = "/v1/agent";
     }
     int count = snprintf(header, sizeof(header),
         "%s %s HTTP/1.1\r\nHost: localhost\r\nRagent-Request-Id: %" PRIu64 "\r\n"

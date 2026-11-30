@@ -28,7 +28,7 @@
 /whitelist 请把git移出宿主机观察白名单
 ```
 
-AGENT/CMD普通对话也可直接说“把git从宿主机观察白名单移除”。
+也可以直接向 Agent 说“把git从宿主机观察白名单移除”。
 直接增删和检查不调用模型；自然语言由模型提出管理请求，客户端校验后处理。
 支持的名称仅为`ls、pwd、cat、head、tail、grep、find、echo、printf、wc、git`，
 默认全部启用，可逐项或全部移除。不提供任意程序的宿主机授权；新增程序须先补充C规则和边界测试。
@@ -42,7 +42,7 @@ AGENT/CMD普通对话也可直接说“把git从宿主机观察白名单移除�
 文件不存在时使用默认11项；空文件或只有注释时禁用全部宿主机观察命令。
 重复项合并，未知名称、路径、参数、NUL及超长内容拒绝；文件不能是符号链接，须归当前用户持有，
 且目录和文件不能由其他用户写入。新文件权限为0600，大小至多8 KiB。
-非法配置停止本地命令执行，不静默恢复默认；CHAT/RAG及本地管理入口仍可使用。
+非法配置停止本地命令执行，不静默恢复默认；对话、知识库检索及本地白名单管理仍可使用。
 `reset`可修复内容错误；权限、归属或文件类型错误须先由用户修复，不自动替换不安全文件。
 
 所有实际变更先展示加入和移除的差异，再从本地TTY确认一次。
@@ -70,7 +70,7 @@ ragent --host 127.0.0.1 --port 9000
 客户端与C服务使用HTTP/1.1长连接，兼容HTTP/1.0，双方须同步升级。
 C服务通过 `config/agent.json` 指定的内部 `/tasks` 接口调用Python Agent；
 公开接口与续行规则见[HTTP协议规范](protocol.md)。
-仅CHAT/RAG的客户端可加 `--remote-only`，该选项禁用本地命令，不会代替用户批准。
+只需要对话或检索时，可用 `--remote-only` 启动客户端，禁用本地命令。
 
 ## 确认与结果
 
@@ -184,10 +184,10 @@ epoll线程不执行命令，也不调用模型或检索。
 
 ## 模型原生联网
 
-CHAT、AGENT和CMD向DeepSeek声明deepseek_web_search与deepseek_read_url，
+Agent 可使用 DeepSeek 原生联网工具 deepseek_web_search 和 deepseek_read_url，
 由服务商自主搜索网页、图片和读取链接；不启动本地Shell，也不需要逐项确认搜索。
 业务函数工具仅包含search_linux_manual和run_command；revise_task及manage_whitelist属于内部控制。
-manage_whitelist只在支持该能力的客户端AGENT/CMD任务中提供，不执行Shell、不在服务端写配置。
+manage_whitelist 只在客户端声明支持该能力时提供，不执行Shell、不在服务端写配置。
 下载及其他本地命令仍由客户端分级、按当前权限确认，并在规定环境内执行。
 
 联网与函数工具并用时按接口要求开启低强度思考；仅对话联网保持非思考模式。

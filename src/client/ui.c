@@ -349,11 +349,6 @@ int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType req
 static void print_help(void)
 {
     puts("指令          说明\n"
-         "/agent        Agent 自动选择可用工具\n"
-         "/chat         模型对话，可自主联网，不操作工作区\n"
-         "/rag          检索 Linux 知识库后回答，并显示来源\n"
-         "/cmd          调用操作工具并解释结果\n"
-         "/back         返回 Agent 模式\n"
          "/details      查看本次会话的本地执行记录\n"
          "/permissions  切换执行权限：逐项确认 / 自动执行\n"
          "/whitelist    管理宿主机观察白名单，可接自然语言\n"
@@ -367,7 +362,7 @@ static void print_help(void)
          "Ctrl+C      取消当前输入或任务，返回提示符\n"
          "Ctrl+D      输入为空时退出\n"
          "\n使用说明\n"
-         "直接输入问题使用当前模式；默认Agent模式自动选择工具。\n"
+         "直接输入问题或任务，Agent按需检索知识库或提出命令。\n"
          "工作区是启动客户端时所在的目录；更换工作区需退出后在新目录启动。\n"
          "命令确认：y/yes/是执行，n/no/否或空行取消；输入?可先追问。\n"
          "通过策略校验的只读命令直接执行，其余命令默认逐项确认。\n"
@@ -394,7 +389,6 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         fputc('\n', stdout);
     }
     editing_ui = ui;
-    ClientMode mode = CLIENT_MODE_AGENT;
     const bool interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     if (interactive) {
         rl_catch_signals = 0;
@@ -410,10 +404,8 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
     while (true) {
         ssize_t length;
         if (interactive) {
-            char prompt[96];
-            snprintf(prompt, sizeof(prompt), terminal_style() ?
-                "\n\001\033[1;38;2;102;204;255m\002%s> \001\033[0m\002" :
-                "\n%s> ", client_mode_name(mode));
+            const char *prompt = terminal_style() ?
+                "\n\001\033[1;38;2;102;204;255m\002agent> \001\033[0m\002" : "\nagent> ";
             free(line);
             line = readline(prompt);
             if (*editing_ui->interrupted) {
@@ -436,7 +428,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
                 add_history(line);
             }
         } else {
-            printf("%s> ", client_mode_name(mode));
+            fputs("agent> ", stdout);
             fflush(stdout);
             length = getline(&line, &capacity, stdin);
             if (length < 0) {
@@ -464,7 +456,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
                 break;
             }
             const int result = client_interactive_request(
-                client, options, client_mode_message_type(mode), query);
+                client, options, MESSAGE_AGENT_REQUEST, query);
             free(query);
             if (result < 0) {
                 free(line);
@@ -486,44 +478,6 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         const char *argument = line + argument_start;
         const size_t argument_length = input_end - argument_start;
         const size_t command_length = command_end - command_start;
-        struct {
-            const char *name;
-            ClientMode mode;
-        } commands[] = {
-            {"/agent", CLIENT_MODE_AGENT},
-            {"/chat", CLIENT_MODE_CHAT},
-            {"/rag", CLIENT_MODE_RAG},
-            {"/cmd", CLIENT_MODE_CMD},
-        };
-        bool mode_command = false;
-        for (size_t index = 0; index < sizeof(commands) / sizeof(commands[0]); ++index) {
-            if (strlen(commands[index].name) != command_length ||
-                memcmp(line + command_start, commands[index].name, command_length) != 0) {
-                continue;
-            }
-            mode_command = true;
-            if (argument_length == 0) {
-                mode = commands[index].mode;
-            } else {
-                char *query = strndup(argument, argument_length);
-                if (query == NULL) {
-                    free(line);
-                    return -1;
-                }
-                const int result =
-                    client_interactive_request(client, options,
-                        client_mode_message_type(commands[index].mode), query);
-                free(query);
-                if (result < 0) {
-                    free(line);
-                    return -1;
-                }
-            }
-            break;
-        }
-        if (mode_command) {
-            continue;
-        }
         if (command_length == strlen("/details") &&
             memcmp(line + command_start, "/details", command_length) == 0) {
             display_details(client, argument, argument_length);
@@ -546,10 +500,7 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
             memcmp(line + command_start, "/exit", command_length) == 0) {
             break;
         }
-        if (command_length == strlen("/back") &&
-            memcmp(line + command_start, "/back", command_length) == 0) {
-            mode = CLIENT_MODE_AGENT;
-        } else if (command_length == strlen("/permissions") &&
+        if (command_length == strlen("/permissions") &&
                    memcmp(line + command_start, "/permissions", command_length) == 0) {
             bool required = client_toggle_permissions(client);
             puts(required ? "当前执行权限：逐项确认（本次会话有效）；只读直接执行，其余命令确认" :

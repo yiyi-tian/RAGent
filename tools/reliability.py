@@ -221,7 +221,7 @@ async def harness(directory, retriever, model, workers=64):
     python_port = listener.getsockname()[1]
     try:
         await web.SockSite(runner, listener).start()
-        async with c_server(directory, f"http://127.0.0.1:{python_port}/agent", workers) as (
+        async with c_server(directory, f"http://127.0.0.1:{python_port}/tasks", workers) as (
             port,
             pid,
         ):
@@ -237,7 +237,7 @@ async def exchange(port, identity, query, mode):
         async with asyncio.timeout(130):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             body = json.dumps({"query": query}).encode()
-            writer.write(frame(mode, identity, body))
+            writer.write(frame(4, identity, body))
             await writer.drain()
             kind, returned, response = await receive_async(reader)
             if returned != identity:
@@ -461,7 +461,7 @@ async def process_faults(directory):
 
         try:
             process = await start()
-            async with c_server(directory, f"http://127.0.0.1:{python_port}/agent") as (port, _):
+            async with c_server(directory, f"http://127.0.0.1:{python_port}/tasks") as (port, _):
                 before = await exchange(port, 1, "test", 1)
                 assert before["code"] == "OK", before
                 process.terminate()
@@ -493,7 +493,7 @@ async def native_smoke(directory, embedding, store):
         async with harness(directory, retrieve, model, 128) as (port, _, _):
             requests = []
             for query in frozen.queries:
-                requests.extend([{"kind": 4, "query": query}, {"kind": 2, "query": query}])
+                requests.extend([{"kind": 4, "query": query}, {"kind": 4, "query": query}])
             process = await asyncio.create_subprocess_exec(
                 "build/socket-probe", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
             )

@@ -38,15 +38,15 @@ Python 运行依赖；依赖不齐时 CMake 会提示未启用，不能将其当
 ## 覆盖范围
 
 - 独立构造HTTP请求与响应，验证HTTP/1.0、HTTP/1.1和64位字符串request_id。
-- CHAT/RAG/CMD/AGENT四种请求的固定响应、中文UTF-8、query原样保留和额外字段忽略。
-- Agent作为交互客户端默认模式，普通输入发送AGENT_REQUEST；单次请求支持四种模式。
+- Agent 请求的固定响应、中文UTF-8、query原样保留和额外字段忽略。
+- 客户端交互和单次请求均发送 AGENT_REQUEST，已删除的模式路由返回 404。
 - 头和消息体各位置拆分、100个请求合并发送及响应顺序、HTTP健康检查。
 - 空消息体、非对象JSON、非法UTF-8、BOM、尾随垃圾、缺失或错误类型的query、空白query。
 - 超长头、歧义Content-Length、Transfer-Encoding、媒体类型、方法与路由错误，以及非法请求ID。
 - 1 MiB请求边界、1 MiB响应边界与编码后响应超限的INTERNAL_ERROR。
 - 10个客户端通过同步屏障同时保持连接，每个客户端连续发送10条独立请求，核验ID及结果。
 - 不完整HTTP消息中途断开、慢读取的大响应、连接背压及其他客户端继续可用。
-- C客户端单次请求、REPL模式切换、帮助和网络状态检查。
+- 客户端帮助、旧指令拒绝和状态检查。
 - 伪终端中的中文插入与删除、长行清空、上下历史、输入取消及任务取消后重新连接。
   输入取消另用暂停进程后排入草稿的固定时序验证，确保TTY与Readline预读内容不会混入下一条问题。
   提示符检测区分新一轮输入与行内重绘，避免测试提前发送下一条输入。
@@ -59,7 +59,7 @@ Python 运行依赖；依赖不齐时 CMake 会提示未启用，不能将其当
 
 ## Agent、模型与检索覆盖
 
-- 四种模式、独立上下文、多轮工具调用、并行、模式授权、参数类型和部分失败。
+- 独立上下文、多轮工具调用、工具权限、参数类型和部分失败。
 - 重复调用 ID、单轮工具数与模型调用轮数限制、请求总超时。
 - C HTTP 连接失败、超时、非法 JSON、字段缺失、错误码映射和响应大小边界。
 - C 排队过期不调用后端、剩余预算不重置、独立连接的HTTP健康检查不受业务排队阻塞；Python 校验并应用剩余预算。
@@ -121,7 +121,7 @@ wheel已重新构建并核对固定工作进程模块和uvloop依赖；项目依
 调用，临时容器与卷已清理，见`artifacts/performance/worker-uvloop-final-smoke/verdict.json`。
 后续发布已完成独立Ubuntu文件系统中的全新虚拟环境安装与源码构建；另一台物理设备尚未验收。
 
-四种模式的协议与工具行为由回归测试覆盖；当前真实模型小样本与并发结果见上述专项验收记录。
+Agent 的协议与工具行为由回归测试覆盖；当前真实模型小样本与并发结果见上述专项验收记录。
 当前知识库来源级指标与真实回答样本见[发布验收](release.md#数据与检索)。
 
 客户端分级命令使用真实C策略组件及rootless容器，验证范围见下文。真实千在途已完成1000/1000成功，但吞吐8.822请求/秒，
@@ -308,7 +308,7 @@ RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 RAGENT_SERVER="$PWD/build/agent-ser
 ## HTTP接入与压测
 
 客户端和C服务使用HTTP/1.1长连接，兼容HTTP/1.0。启动参数和默认端口不变，双方需同步更新。
-`GET /health`仅检查C服务；业务测试必须向四种模式的POST接口发送JSON。
+`GET /health`仅检查C服务；业务测试可向目标 POST 接口发送 JSON。
 
 以下使用独立端口的固定响应服务，验证HTTP接入，不调用模型或检索，不代表真实模型吞吐：
 
@@ -320,15 +320,15 @@ RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 RAGENT_SERVER="$PWD/build/agent-ser
 
 ```bash
 printf '%s' '{"query":"hello"}' > /tmp/ragent-http-request.json
-ab -l -n 100 -c 10 -T application/json -p /tmp/ragent-http-request.json http://127.0.0.1:19000/v1/chat
-ab -l -k -n 1000 -c 1000 -T application/json -p /tmp/ragent-http-request.json http://127.0.0.1:19000/v1/chat
+ab -l -n 100 -c 10 -T application/json -p /tmp/ragent-http-request.json http://127.0.0.1:19000/v1/agent
+ab -l -k -n 1000 -c 1000 -T application/json -p /tmp/ragent-http-request.json http://127.0.0.1:19000/v1/agent
 ```
 
 `-l`允许request_id长度变化，不将合法响应长度差异计作失败。
 若已安装wrk，可对同一固定响应服务运行：
 
 ```bash
-wrk -t4 -c1000 -d10s -s tools/http-load.lua http://127.0.0.1:19000/v1/chat
+wrk -t4 -c1000 -d10s -s tools/http-load.lua http://127.0.0.1:19000/v1/agent
 ```
 
 同连接请求按顺序响应；并行业务测试使用多个连接。队列满返回503/SERVER_BUSY，

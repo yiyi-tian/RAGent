@@ -51,7 +51,6 @@ class WorkerIntegrationTests(unittest.TestCase):
                         if local_commands:
                             body = {
                                 "request_id": str(identity),
-                                "mode": "cmd",
                                 "query": "输出目录",
                                 "workspace": {"name": "fixture"},
                             }
@@ -73,7 +72,6 @@ class WorkerIntegrationTests(unittest.TestCase):
                             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                             body = {
                                 "request_id": str(identity),
-                                "mode": "cmd",
                                 "task_state": state,
                                 "results": [
                                     {
@@ -93,12 +91,11 @@ class WorkerIntegrationTests(unittest.TestCase):
                         else:
                             body = {
                                 "request_id": str(identity),
-                                "mode": "chat",
                                 "query": "测试问题",
                             }
                             connection.request(
                                 "POST",
-                                "/agent",
+                                "/tasks",
                                 json.dumps(body),
                                 {"Content-Type": "application/json"},
                             )

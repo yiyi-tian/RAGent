@@ -45,12 +45,12 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(1)
 
         async with TestClient(TestServer(create_app(model=SlowModel(), timeout=2))) as client:
-            payload = {"request_id": "1", "mode": "chat", "query": "测试", "timeout_ms": 20}
-            response = await client.post("/agent", json=payload)
+            payload = {"request_id": "1", "query": "测试", "timeout_ms": 20}
+            response = await client.post("/tasks", json=payload)
             self.assertEqual((await response.json())["code"], "UPSTREAM_TIMEOUT")
             for invalid in (0, -1, True, "20", 600001):
                 payload["timeout_ms"] = invalid
-                response = await client.post("/agent", json=payload)
+                response = await client.post("/tasks", json=payload)
                 self.assertEqual(response.status, 400)
 
     @unittest.skipUnless(os.environ.get("RAGENT_SERVER"), "需设置 C 服务路径")
@@ -69,7 +69,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                     "port": port,
                     "worker_threads": 1,
                     "agent_timeout_ms": 600,
-                    "agent_url": f"http://127.0.0.1:{http.server_port}/agent",
+                    "agent_url": f"http://127.0.0.1:{http.server_port}/tasks",
                 }
                 server = Path(os.environ["RAGENT_SERVER"])
                 env = dict(os.environ)
@@ -105,9 +105,9 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                             socket.create_connection(("127.0.0.1", port), timeout=3) as second,
                         ):
                             body = b'{"query":"test"}'
-                            connection.sendall(frame(1, 1, body))
+                            connection.sendall(frame(4, 1, body))
                             time.sleep(0.05)
-                            second.sendall(frame(1, 2, body))
+                            second.sendall(frame(4, 2, body))
                             results = {}
                             for peer in (connection, second):
                                 kind, request_id, response = receive(peer)

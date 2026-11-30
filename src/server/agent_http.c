@@ -20,12 +20,13 @@ typedef struct {
 
 int agent_http_configure(const char *url, unsigned timeout_ms)
 {
-    if (strlen(url) >= sizeof(endpoint)) {
+    size_t length = strlen(url);
+    if (length >= sizeof(endpoint) ||
+        (length != 0 && (length < 6 || strcmp(url + length - 6, "/tasks") != 0))) {
         return -1;
     }
     strcpy(endpoint, url);
-    size_t length = strlen(url);
-    tasks_enabled = length >= 6 && strcmp(url + length - 6, "/tasks") == 0;
+    tasks_enabled = length != 0;
     timeout = timeout_ms;
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         return -1;
@@ -68,7 +69,7 @@ static void load_model_info(void)
     char target[sizeof(endpoint) + 8];
     strcpy(target, endpoint);
     char *path = strrchr(target, '/');
-    if (path == NULL || (strcmp(path, "/tasks") != 0 && strcmp(path, "/agent") != 0)) {
+    if (path == NULL || strcmp(path, "/tasks") != 0) {
         return;
     }
     strcpy(path, "/health");
@@ -164,15 +165,13 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
     if (!body) {
         return -1;
     }
-    const char *modes[] = {"", "chat", "rag", "cmd", "agent"};
     char id[32];
     snprintf(id, sizeof(id), "%llu", (unsigned long long)request->request_id);
     json_object_object_add(body, "request_id", json_object_new_string(id));
-    json_object_object_add(body, "mode", json_object_new_string(modes[request->type]));
     unsigned budget_ms = remaining_ms < timeout ? remaining_ms : timeout;
-    if (tasks_enabled && (request->type == MESSAGE_CMD_REQUEST ||
-                          request->type == MESSAGE_AGENT_REQUEST)) {
-        json_object *deadline_value = json_object_object_get(body, "private_deadline_ms");
+    json_object *deadline_value = json_object_object_get(body, "private_deadline_ms");
+    bool workspace_task = tasks_enabled && deadline_value != NULL;
+    if (workspace_task) {
         int64_t deadline = json_object_get_int64(deadline_value);
         int64_t left = deadline - ((int64_t)started.tv_sec * 1000 + started.tv_nsec / 1000000);
         if (left <= 0) {
@@ -205,13 +204,7 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
     }
     if (curl && headers && budget_ms > 0) {
         json_object_object_add(body, "timeout_ms", json_object_new_int64(budget_ms));
-        char target[sizeof(endpoint)];
-        strcpy(target, endpoint);
-        if (tasks_enabled && request->type != MESSAGE_CMD_REQUEST &&
-            request->type != MESSAGE_AGENT_REQUEST) {
-            strcpy(target + strlen(target) - 6, "/agent");
-        }
-        curl_easy_setopt(curl, CURLOPT_URL, target);
+        curl_easy_setopt(curl, CURLOPT_URL, endpoint);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_object_to_json_string(body));
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)budget_ms);
@@ -238,7 +231,7 @@ int agent_http_request_controlled(const Frame *request, unsigned remaining_ms,
                    json_object_object_get_ex(result, "sources", &sources) &&
                    json_object_is_type(sources, json_type_array);
     json_object *kind = result == NULL ? NULL : json_object_object_get(result, "kind");
-    bool proposal = tasks_enabled && http_status == 200 &&
+    bool proposal = workspace_task && http_status == 200 &&
         json_object_is_type(kind, json_type_string) &&
         (strcmp(json_object_get_string(kind), "command_proposal") == 0
             || strcmp(json_object_get_string(kind), "whitelist_proposal") == 0);

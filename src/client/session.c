@@ -222,7 +222,7 @@ static bool task_alive(void *context)
         json_object_put(value);
     }
     if (!valid && response.type == MESSAGE_ERROR) {
-        client_ui_display_response(task->client->ui, &response, MESSAGE_CMD_REQUEST);
+        client_ui_display_response(task->client->ui, &response, MESSAGE_AGENT_REQUEST);
     }
     frame_destroy(&response);
     task->live = valid;
@@ -885,7 +885,7 @@ int client_whitelist_command(Client *client, const ClientOptions *options,
         return -1;
     }
     client->transport.whitelist_only = true;
-    int result = client_interactive_request(client, options, MESSAGE_CMD_REQUEST, query);
+    int result = client_interactive_request(client, options, MESSAGE_AGENT_REQUEST, query);
     client->transport.whitelist_only = false;
     free(query);
     return result;
@@ -926,7 +926,7 @@ int client_run(const ClientOptions *options, volatile sig_atomic_t *interrupted)
     }
     int result;
     if (options->once) {
-        result = client_request(&client, client_mode_message_type(options->mode), options->query);
+        result = client_request(&client, MESSAGE_AGENT_REQUEST, options->query);
         if (result > 0) {
             result = 3;
         } else if (result < 0) {

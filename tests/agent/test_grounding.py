@@ -37,7 +37,7 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
         query = "grep 的退出状态 0、1、2 分别表示什么？"
         retrieve = AsyncMock(return_value={"text": "grep(1)：退出状态说明", "sources": []})
         model = InspectingModel("grep")
-        await answer(query, "agent", model, retriever=retrieve)
+        await answer(query, model, retriever=retrieve, tools=("search_linux_manual", "diagnose"))
         retrieve.assert_awaited_once_with(query + "\n检索重点：grep")
         context = model.contexts[-1]
         self.assertTrue(any(isinstance(m, HumanMessage) and m.content == query for m in context))
@@ -54,18 +54,33 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
             ("systemctl status", query + "\n检索重点：systemctl status"),
         ):
             retrieve = AsyncMock(return_value={"text": "证据", "sources": []})
-            await answer(query, "agent", InspectingModel(tool_query), retriever=retrieve)
+            await answer(
+                query,
+                InspectingModel(tool_query),
+                retriever=retrieve,
+                tools=("search_linux_manual", "diagnose"),
+            )
             retrieve.assert_awaited_once_with(expected)
 
     async def test_query_limit_keeps_original_question(self):
         query = "问" * 4096
         retrieve = AsyncMock(return_value={"text": "证据不足", "sources": []})
-        await answer(query, "agent", InspectingModel("grep"), retriever=retrieve)
+        await answer(
+            query,
+            InspectingModel("grep"),
+            retriever=retrieve,
+            tools=("search_linux_manual", "diagnose"),
+        )
         retrieve.assert_awaited_once_with(query)
 
     async def test_empty_tool_query_remains_a_failure(self):
         retrieve = AsyncMock()
-        result = await answer("原问题", "agent", InspectingModel(" "), retriever=retrieve)
+        result = await answer(
+            "原问题",
+            InspectingModel(" "),
+            retriever=retrieve,
+            tools=("search_linux_manual", "diagnose"),
+        )
         retrieve.assert_not_awaited()
         self.assertEqual(result["actions"][0]["status"], "failed")
 
@@ -90,13 +105,13 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
                 return AIMessage(content="结束")
 
         retrieve = AsyncMock(return_value={"text": "证据不足", "sources": []})
-        await answer("原问题", "rag", Model(), retriever=retrieve)
+        await answer("原问题", Model(), retriever=retrieve, evidence_required=True)
         self.assertTrue(any(isinstance(m, SystemMessage) for m in contexts[-1]))
         retrieve.assert_awaited_once_with("原问题")
-        await answer("原问题", "chat", Model(), retriever=retrieve)
+        await answer("原问题", Model(), retriever=retrieve)
         instructions = [m.content for m in contexts[-1] if isinstance(m, SystemMessage)]
         self.assertNotIn(RETRIEVAL_INSTRUCTION, instructions)
-        self.assertTrue(any("当前为CHAT" in str(text) for text in instructions))
+        self.assertTrue(any("不具备本地执行能力" in str(text) for text in instructions))
         self.assertEqual(retrieve.await_count, 1)
 
 

@@ -8,7 +8,7 @@ HTTP接口以[协议规范](protocol.md)为准。
 | 模块 | 职责 |
 |---|---|
 | `src/client/main.c` | 命令行入口、locale与信号处理，启动客户端生命周期 |
-| `src/client/options.c` | 启动参数校验与模式映射 |
+| `src/client/options.c` | 启动参数解析与校验 |
 | `src/client/transport.c` | Socket、HTTP收发、超时及命令提案的协议往返 |
 | `src/client/session.c` | 工作区注册、命令执行续行、取消重连、执行记录所有权 |
 | `src/client/whitelist.c` | 本地白名单指令、差异展示和强制确认 |
@@ -41,7 +41,7 @@ HTTP 配置在线程启动前复制，调用期间不变。C 工作线程使用 
 
 ## 内部 HTTP 接口
 
-Python 默认监听 `127.0.0.1:9001`，提供 `POST /agent`：
+Python 默认监听 `127.0.0.1:9001`，提供 `POST /tasks`。
 
 HTTP服务使用uvloop事件循环；单进程与固定多进程入口采用相同的事件循环实现。
 
@@ -53,10 +53,10 @@ HTTP服务使用uvloop事件循环；单进程与固定多进程入口采用相�
 重新启动，不在请求中隐式重试。C网络线程按公开HTTP接口接入客户端。
 
 ```json
-{"request_id":"1","mode":"rag","query":"如何列出隐藏文件？"}
+{"request_id":"1","query":"如何列出隐藏文件？"}
 ```
 
-request_id 使用字符串避免 64 位整数精度问题；该入口mode为chat或rag；CMD/AGENT使用下文的/tasks。
+request_id 使用字符串避免 64 位整数精度问题；未登记工作区时只提供对话、联网及检索。
 成功返回 `text` 字符串、`sources` 数组和 `actions` 数组。来源形状见 HTTP协议；
 actions 每项包含 `tool`、`status`、`summary`，status 为 success 或 failed。
 失败返回 `code`、`message`，C 负责映射为 HTTP错误 并保留原 request_id。
@@ -74,19 +74,11 @@ UPSTREAM_TIMEOUT；模型连接、认证、非法响应及必需检索失败使�
 ## Agent 与工具
 
 每请求创建独立消息上下文，保存原始问题、模型实际返回的 AIMessage、工具调用 ID
-及对应 ToolMessage。工具执行前校验工具名、参数和模式权限，独立调用并行执行。
+及对应 ToolMessage。工具执行前校验工具名、参数和会话权限。
 工具失败保留失败摘要与成功结果，不伪造调用历史。
 AGENT 调用真实手册检索时，保留用户原问题；模型提供不同查询词时追加为检索重点，
 避免将具体操作缩成一个命令名；合并超过检索长度上限时仅保留原问题。
-RAG 和已调用检索的 AGENT 会加入只依据证据作答的
-系统提示，证据不足时要求说明缺口；提示约束不代表模型一定遵守。CHAT 不受此约束。
-
-| 模式 | 工具策略 |
-|---|---|
-| CHAT | 无工具 |
-| RAG | 编排层强制检索后提供证据，不插入伪造的模型工具调用 |
-| CMD | run_command命令提案 |
-| AGENT | search_linux_manual 与run_command |
+检索后加入基于证据作答的系统提示，证据不足时说明缺口。
 
 每请求模型调用上限由`RAGENT_MAX_MODEL_CALLS`配置，每轮最多4个工具。服务总时限默认 120 秒，可通过
 `--request-timeout` 设置；无成功结果时总超时返回错误，有成功工具结果时返回未完成摘要。
@@ -95,7 +87,7 @@ RAG 和已调用检索的 AGENT 会加入只依据证据作答的
 ## 模型与检索
 
 `--model mock|deepseek` 选择模型，默认 mock。DeepSeek 适配器使用 LangChain
-ChatOpenAI，按模式绑定工具，采用非流式、非思考模式，不自动重试，默认并发上限为 32，可用 RAGENT_MODEL_CONCURRENCY 设置。
+ChatOpenAI，按请求权限绑定工具，使用非流式调用，不自动重试，默认并发上限为 32，可用 RAGENT_MODEL_CONCURRENCY 设置。
 检索使用独立固定线程池，默认 8 个线程，可用 RAGENT_RETRIEVAL_WORKERS 设置；
 创建者负责在服务退出时关闭检索器并回收线程。
 环境变量见 `.env.example`；启动时由 shell 导出。配置缺失或非法时启动失败。
@@ -139,7 +131,7 @@ CLI在线服务持有的模型客户端、检索线程池与执行器在应用�
 
 ## 可暂停的命令任务
 
-`POST /tasks`承载CMD和AGENT。初次请求包含query、mode和workspace；恢复请求包含
+初次命令任务包含 query 和已登记的 workspace；恢复请求包含
 C网络线程保存的task_state与按原tool_call ID排序的results。Python工作进程不持有待确认会话。
 模型调用保持实际AIMessage和ToolMessage，调用上限由RAGENT_MAX_MODEL_CALLS配置；
 每轮至多4工具，最后一次调用只用于收尾，按序执行命令。
@@ -188,16 +180,15 @@ limits模块统一读取RAGENT_MAX_MODEL_CALLS，新任务保存上限，续行�
 Python `/health`通过`model_info`提供模型名和配置容量，不调用云服务。
 C服务启动时读取并缓存，会话就绪响应（`kind=session_ready`）和
 `GET /health`响应（`kind=health`）附带配置，客户端据此初始化状态。
-Python telemetry模块以ContextVar隔离每次HTTP处理，TrackedModel包裹所有模式和追问的模型调用。
+Python telemetry模块以ContextVar隔离每次HTTP处理，TrackedModel统计任务和追问的模型用量。
 使用AIMessage.usage_metadata的真实计数，缺失或失败明确标记；不按字符数估算Token。
 响应以可选telemetry传回C服务，C服务透传；追问错误转换时保留该字段。
 DeepSeekModel读取RAGENT_CONTEXT_WINDOW_TOKENS（0为未知），仅用于显示窗口占用，不施加输入限制。
 
-## 模式能力与时间上下文
+## 工具权限与时间上下文
 
-prompts模块按当前请求模式说明能力，历史中的工具描述不改变当前工具集合。
-CHAT只使用模型原生联网，不提供工作区工具；RAG只检索知识库；越权工具调用直接返回切换/agent或/cmd的指引，不执行或伪造工具结果。
-AGENT/CMD的命令仍由客户端中介执行，模型文字和JSON不构成执行事实或授权。
+工具权限由当前请求决定，历史记录不能授予权限。
+Agent 的命令仍由客户端中介执行，模型文字和JSON不构成执行事实或授权。
 
 history模块将普通回答保留为AIMessage，将有界的执行与追问摘要单独作为历史资料传入。
 不将内部execution/answer包装当成历史回答示例；用户明确要求JSON时仍按要求输出JSON。
@@ -221,7 +212,7 @@ man集合及快照维持原协议；文档集合使用独立格式版本、相�
 ManualRetriever可同时持有man与文档存储，查询向量共享，默认每库最多5条证据；
 保留man内部排序，不直接比较两库分数。新别名尚不存在时仅返回man；已存在库的故障须上报。
 工具名仍为search_linux_manual，sources保持source/chunk_id/text/score，source带页码或标题及行范围，
-来源字段沿用现有结构。文档仅作为证据，不能改变模式、工具权限或执行授权。
+来源字段沿用现有结构。文档仅作为证据，不能改变工具权限或执行授权。
 
 ## 白名单配置与管理
 

@@ -72,7 +72,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         retriever = ManualRetriever(SimpleNamespace(), SimpleNamespace(), workers=1)
         self.addAsyncCleanup(retriever.close)
         with patch("ragent.retrieval.search_linux_manual", side_effect=search):
-            task = asyncio.create_task(answer("问题", "rag", retriever=retriever, timeout=2))
+            task = asyncio.create_task(
+                answer("问题", retriever=retriever, timeout=2, evidence_required=True)
+            )
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
                 task.cancel()

@@ -19,7 +19,7 @@ int main(int argc, char **argv)
     setlocale(LC_CTYPE, "");
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         puts("agent [--host IPv4] [--port PORT] [--timeout-ms N]\n"
-             "      [--mode agent|chat|rag|cmd --query TEXT] [--remote-only]\n"
+             "      [--query TEXT] [--remote-only]\n"
              "响应等待默认 130000 毫秒，可通过 --timeout-ms 调整。");
         return 0;
     }

@@ -138,7 +138,7 @@ async def main_async(args):
             worker_threads=args.workers,
             task_capacity=1024,
             result_capacity=256,
-            agent_url=f"http://127.0.0.1:{python_port}/agent",
+            agent_url=f"http://127.0.0.1:{python_port}/tasks",
             agent_timeout_ms=125000,
         )
         path = directory / f"config-{count}.json"
@@ -216,8 +216,7 @@ async def main_async(args):
                             reader, writer = await asyncio.open_connection("127.0.0.1", port)
                             writers.append(writer)
                             body = json.dumps({"query": case["query"]}).encode()
-                            mode = 2 if identity % 2 == 0 else 4
-                            writer.write(frame(mode, identity, body))
+                            writer.write(frame(4, identity, body))
                             await writer.drain()
                             row["code"] = await receive(reader, identity)
                     except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
@@ -249,7 +248,7 @@ async def main_async(args):
                             "mode": "business",
                             "requests": [
                                 {"kind": 4, "query": case["query"]},
-                                {"kind": 2, "query": case["query"]},
+                                {"kind": 4, "query": case["query"]},
                             ],
                         }
                         output, _ = await asyncio.wait_for(

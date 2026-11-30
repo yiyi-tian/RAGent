@@ -213,8 +213,6 @@ class WhitelistTransportTests(unittest.IsolatedAsyncioTestCase):
             str(self.client),
             "--port",
             str(self.port),
-            "--mode",
-            "cmd",
             "--query",
             "查看目录",
             env=self.environment,
@@ -258,8 +256,6 @@ class WhitelistTransportTests(unittest.IsolatedAsyncioTestCase):
             str(self.client),
             "--port",
             str(self.port),
-            "--mode",
-            "cmd",
             "--query",
             "移除git白名单",
             env=self.environment,
@@ -288,7 +284,7 @@ class WhitelistTransportTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         try:
             await exchange(reader, writer, 7, 1, {"name": "old-client"})
-            kind, answer = await exchange(reader, writer, 3, 2, {"query": "管理白名单"})
+            kind, answer = await exchange(reader, writer, 4, 2, {"query": "管理白名单"})
             self.assertEqual(kind, 100)
             self.assertEqual(answer["status"], "failed")
             self.assertNotIn("manage_whitelist", self.model.allowed[0])
