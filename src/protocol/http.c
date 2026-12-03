@@ -29,6 +29,7 @@ static const struct {
     const char *kind;
 } response_kinds[] = {
     {MESSAGE_RESPONSE, "response"},
+    {MESSAGE_TEXT_DELTA, "text_delta"},
     {MESSAGE_ERROR, "error"},
     {MESSAGE_COMMAND_PROPOSAL, "command_proposal"},
     {MESSAGE_SESSION_READY, "session_ready"},
@@ -187,8 +188,96 @@ static int route_request(FrameDecoder *decoder, Frame *frame, const char *method
     return 0;
 }
 
+/* 每个响应分块承载一条 JSON 记录，终态记录之后必须有 HTTP 结束分块。 */
+static int decode_stream(FrameDecoder *decoder, Frame *frame, const char **error)
+{
+    size_t digits = 0;
+    size_t length = 0;
+    while (digits < decoder->length && isxdigit(decoder->data[digits])) {
+        unsigned char byte = decoder->data[digits++];
+        unsigned value = isdigit(byte) ? byte - '0' : tolower(byte) - 'a' + 10;
+        length = length * 16 + value;
+        if (digits > 8 || length > RAGENT_MAX_BODY_SIZE) {
+            return fail(decoder, 400, error, "HTTP流式分块过长");
+        }
+    }
+    if (decoder->length < digits + 2) {
+        return 0;
+    }
+    if (digits == 0 || memcmp(decoder->data + digits, "\r\n", 2) != 0 || length == 0) {
+        return fail(decoder, 400, error, "HTTP流式分块非法或缺少终态");
+    }
+    const unsigned char *data = decoder->data + digits + 2;
+    size_t total = digits + 2 + length + 2;
+    if (decoder->length < total) {
+        return 0;
+    }
+    if (data[length - 1] != '\n' || memcmp(data + length, "\r\n", 2) != 0) {
+        return fail(decoder, 400, error, "HTTP流式记录非法");
+    }
+    json_object *body = json_parse_object(data, length - 1);
+    json_object *kind = json_object_object_get(body, "kind");
+    json_object *id = json_object_object_get(body, "request_id");
+    if (!json_object_is_type(kind, json_type_string) || !json_object_is_type(id, json_type_string)
+        || !decimal(json_object_get_string(id), json_object_get_string_len(id), &frame->request_id)
+        || frame->request_id == 0) {
+        json_object_put(body);
+        return fail(decoder, 400, error, "HTTP流式记录标识非法");
+    }
+    for (size_t i = 0; i < sizeof(response_kinds) / sizeof(response_kinds[0]); ++i) {
+        if (exact(json_object_get_string(kind), json_object_get_string_len(kind),
+                response_kinds[i].kind)) {
+            frame->type = response_kinds[i].type;
+            break;
+        }
+    }
+    if (frame->type == MESSAGE_TEXT_DELTA) {
+        if (length > RAGENT_MAX_BODY_SIZE - decoder->streamed_bytes) {
+            json_object_put(body);
+            return fail(decoder, 400, error, "流式正文超出上限");
+        }
+        decoder->streamed_bytes += length;
+    } else {
+        if (frame->type != MESSAGE_RESPONSE && frame->type != MESSAGE_ERROR) {
+            json_object_put(body);
+            return fail(decoder, 400, error, "HTTP流式终态非法");
+        }
+        if (decoder->length < total + 5) {
+            json_object_put(body);
+            return 0;
+        }
+        if (memcmp(decoder->data + total, "0\r\n\r\n", 5) != 0) {
+            json_object_put(body);
+            return fail(decoder, 400, error, "HTTP流式结束分块非法");
+        }
+        total += 5;
+        decoder->stream = false;
+    }
+    json_object_object_del(body, "kind");
+    json_object_object_del(body, "request_id");
+    const char *text = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
+    frame->body_length = strlen(text);
+    frame->body = malloc(frame->body_length);
+    if (frame->body != NULL) {
+        memcpy(frame->body, text, frame->body_length);
+    }
+    frame->http_close = decoder->stream_close;
+    json_object_put(body);
+    if (frame->body == NULL) {
+        return fail(decoder, 500, error, "无法分配流式响应");
+    }
+    decoder->length -= total;
+    memmove(decoder->data, decoder->data + total, decoder->length);
+    decoder->header_length = 0;
+    return 1;
+}
+
 int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
 {
+    memset(frame, 0, sizeof(*frame));
+    if (decoder->stream) {
+        return decode_stream(decoder, frame, error);
+    }
     if (decoder->length == 0) {
         return 0;
     }
@@ -231,6 +320,8 @@ int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
     bool explicit_close = false;
     bool content_type_seen = false;
     bool transfer = false;
+    bool chunked = false;
+    bool ndjson = false;
     for (size_t index = 0; index < header_count; ++index) {
         struct phr_header *header = &headers[index];
         if (header->name == NULL) {
@@ -242,7 +333,10 @@ int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
             }
             length_seen = true;
         } else if (equal(header->name, header->name_len, "Transfer-Encoding")) {
+            chunked = !transfer && equal(header->value, header->value_len, "chunked");
             transfer = true;
+        } else if (!response && equal(header->name, header->name_len, "Accept")) {
+            frame->stream = equal(header->value, header->value_len, "application/x-ndjson");
         } else if (equal(header->name, header->name_len, "Content-Encoding")) {
             return fail(decoder, 415, error, "不支持压缩消息体");
         } else if (equal(header->name, header->name_len, "Expect")) {
@@ -267,6 +361,7 @@ int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
             while (end < header->value_len && header->value[end] != ';') {
                 ++end;
             }
+            ndjson = equal(header->value, end, "application/x-ndjson");
             content_type = equal(header->value, end, "application/json");
             if (end < header->value_len) {
                 const char *parameter = header->value + end + 1;
@@ -284,6 +379,14 @@ int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
                 close_connection = false;
             }
         }
+    }
+    if (decoder->allow_stream && response && status == 200 && ndjson && chunked && !length_seen) {
+        decoder->stream = true;
+        decoder->stream_close = close_connection || explicit_close;
+        decoder->streamed_bytes = 0;
+        decoder->length -= (size_t)parsed;
+        memmove(decoder->data, decoder->data + parsed, decoder->length);
+        return frame_decoder_next(decoder, frame, error);
     }
     if (transfer) {
         return fail(decoder, length_seen ? 400 : 501, error, "不支持Transfer-Encoding");
@@ -353,7 +456,8 @@ int frame_decoder_next(FrameDecoder *decoder, Frame *frame, const char **error)
                 break;
             }
         }
-        if (!valid || frame->type == 0 || ((status >= 400) != (frame->type == MESSAGE_ERROR))
+        if (!valid || frame->type == 0 || frame->type == MESSAGE_TEXT_DELTA
+            || ((status >= 400) != (frame->type == MESSAGE_ERROR))
             || (frame->type != MESSAGE_ERROR && status != 200)) {
             json_object_put(body);
             frame_destroy(frame);
@@ -516,9 +620,10 @@ int frame_encode(const Frame *frame, unsigned char **encoded, size_t *encoded_le
         }
         header_length = snprintf(header, sizeof(header),
             "%s %s HTTP/1.1\r\nHost: localhost\r\nRagent-Request-Id: %" PRIu64 "\r\n"
-            "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+            "%sContent-Type: application/json\r\nContent-Length: %zu\r\n"
             "Connection: keep-alive\r\n\r\n",
-            frame->type == MESSAGE_PING ? "GET" : "POST", path, frame->request_id, length);
+            frame->type == MESSAGE_PING ? "GET" : "POST", path, frame->request_id,
+            frame->stream ? "Accept: application/x-ndjson\r\n" : "", length);
     }
     if (header_length < 0 || (size_t)header_length >= sizeof(header)
         || length > RAGENT_MAX_BODY_SIZE) {

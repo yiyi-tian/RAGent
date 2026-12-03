@@ -20,7 +20,9 @@ from .agent import MockModel, RETRIEVAL_INSTRUCTION, TOOLS
 from .errors import ModelError
 from .history import history_messages
 from .prompts import mode_instruction
+from .evidence import cited_sources, register_evidence
 from .limits import FINAL_INSTRUCTION, model_call_limit
+from .streaming import SINK, invoke_answer
 from .native_web import NATIVE_WEB_TOOLS, WEB_CONTEXT_LIMIT, answer_text, response_web_context
 
 
@@ -41,11 +43,20 @@ TOOLS["run_command"] = run_command
 
 @tool
 def manage_whitelist(
-    action: str, add: list[str] | None = None, remove: list[str] | None = None
+    action: str,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    group: str | None = None,
+    entry: str | list[str] | None = None,
 ) -> dict:
-    """管理客户端宿主机观察白名单。action为show、update或reset；仅update接受add/remove名称列表。
+    """提出客户端规则变更，由用户本地确认。
 
-    只生成本地管理提案，不执行Shell；变更始终由用户另行确认，不能增加未审查的程序。
+    action 可为 show、reset、update、rule_add、rule_remove。
+    update 的 add/remove 用于恢复或移除内置观察程序。
+    rule_add/rule_remove 接受 group 和 entry，group 为 safe_commands、
+    conditional_commands、dangerous_commands、forbidden_commands 之一。
+    entry 为危险或禁止程序名，或包含程序名与精确参数的数组。
+    自定义放行仅进入无网络容器，可能写入工作区。
     """
     raise RuntimeError("白名单只能由客户端本地配置管理器修改")
 
@@ -59,7 +70,7 @@ def finish(state: dict, text: str, status: str = "completed") -> dict:
         "kind": "final",
         "status": status,
         "text": text,
-        "sources": state["sources"],
+        "sources": cited_sources(text, state["sources"]),
         "actions": state["actions"],
     }
     if "question_id" in state:
@@ -186,9 +197,9 @@ def new_task(
             1,
             SystemMessage(
                 content=(
-                    "客户端支持manage_whitelist内部管理控制：show查看目录和当前名单，"
-                    "update加入或移除，reset恢复默认。白名单仅控制受限宿主机观察执行，"
-                    "移除后命令仍可进入容器，不是全局禁用。只允许本地已审查的11个命令。"
+                    "客户端支持manage_whitelist管理命令规则：show查看，rule_add/rule_remove增删规则，"
+                    "update只增删内置观察程序，reset恢复默认。"
+                    "未知程序的精确规则只允许在无网络容器内执行，仍可写工作区。"
                     "管理不能使用run_command、编辑配置文件或解释器代替；"
                     "每次变更单独确认，自动执行权限也不能跳过。"
                     "管理提案必须单独调用，不与其他工具混在同一轮；"
@@ -372,6 +383,35 @@ def original_pending(state: dict, command: str, cwd: str) -> bool:
 
 
 def whitelist_request(args: dict) -> dict:
+    args = {key: value for key, value in args.items() if value is not None}
+    action = args.get("action")
+    if action in ("rule_add", "rule_remove") or (action == "show" and "group" in args):
+        group = args.get("group")
+        groups = (
+            "safe_commands",
+            "conditional_commands",
+            "dangerous_commands",
+            "forbidden_commands",
+        )
+        if group not in groups:
+            raise ValueError("规则分类非法")
+        if action == "show":
+            if set(args) != {"action", "group"}:
+                raise ValueError("查看规则仅接受分类")
+            return {"action": action, "group": group}
+        entry = args.get("entry")
+        values = [entry] if isinstance(entry, str) else entry
+        if (
+            set(args) != {"action", "group", "entry"}
+            or not isinstance(values, list)
+            or not 1 <= len(values) <= 33
+            or any(
+                not isinstance(value, str) or "\0" in value or len(value.encode()) > 512
+                for value in values
+            )
+        ):
+            raise ValueError("规则条目非法")
+        return {"action": action, "group": group, "entry": entry}
     if set(args) - {"action", "add", "remove"}:
         raise ValueError("白名单管理参数非法")
     action = args.get("action")
@@ -554,7 +594,16 @@ async def advance_task(state: dict, model=None, retriever=None, results: list | 
             messages.append(
                 SystemMessage(content="下一次调用只用于总结；仅在必要时进行最后的查证。")
             )
-        response = await selected.ainvoke(messages, [] if closing else allowed)
+        tools = [] if closing else allowed
+        streaming = SINK.get() is not None and "question_id" not in state
+        if streaming and not tools:
+            response = await invoke_answer(selected, messages)
+        else:
+            response = await selected.ainvoke(messages, tools)
+            if streaming and isinstance(response, AIMessage) and not response.tool_calls:
+                state["rounds"] += 1
+                messages.append(response)
+                response = await invoke_answer(selected, messages[:-1], response)
         if not isinstance(response, AIMessage):
             raise ModelError("UPSTREAM_UNAVAILABLE", "模型未返回有效消息")
         messages.append(response)
@@ -570,7 +619,8 @@ async def advance_task(state: dict, model=None, retriever=None, results: list | 
                         if context is not None:
                             break
             if context is not None:
-                context["content"] = response.content
+                if not streaming:
+                    context["content"] = response.content
                 if len(json.dumps(context, ensure_ascii=False).encode()) <= WEB_CONTEXT_LIMIT:
                     result["web_context"] = context
             return result
@@ -694,9 +744,9 @@ async def advance_task(state: dict, model=None, retriever=None, results: list | 
                     return finish(
                         state, "检索失败；已完成操作见摘要，后续命令未执行。", "incomplete"
                     )
-                state["sources"].extend(result.get("sources", []))
+                evidence = register_evidence(state["sources"], result)
                 state["actions"].append({"tool": name, "status": "success", "summary": "检索完成"})
-                deferred.append((call, result["text"]))
+                deferred.append((call, evidence))
                 messages.insert(0, SystemMessage(content=RETRIEVAL_INSTRUCTION))
             else:
                 deferred.append((call, "工具未授权，未执行"))

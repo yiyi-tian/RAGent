@@ -8,9 +8,11 @@
 #include <math.h>
 #include <readline/history.h>
 #include <readline/readline.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -91,6 +93,14 @@ static const char *detail_status(const CommandDetail *detail)
 
 static void display_details(const Client *client, const char *argument, size_t length)
 {
+    if (length == 4 && memcmp(argument, "help", 4) == 0) {
+        puts("/details              查看最近一页执行摘要，每页 10 条\n"
+             "/details 编号         查看指定命令的完整原文与输出\n"
+             "/details --last       查看最近一条完整记录\n"
+             "/details --page 页码  查看指定页\n"
+             "执行记录仅在本次会话中保留。");
+        return;
+    }
     const size_t count = client_command_count(client);
     if (count == 0) {
         puts("本次会话没有本地执行记录。");
@@ -129,7 +139,7 @@ static void display_details(const Client *client, const char *argument, size_t l
     }
     free(option);
     if (!valid) {
-        puts("用法：/details | /details 编号 | /details --last | /details --page 页码");
+        puts("详情参数无效，输入 /details help 查看用法。");
         return;
     }
     if (!listing) {
@@ -157,7 +167,7 @@ static void display_details(const Client *client, const char *argument, size_t l
         display_summary(detail->command, 32);
         printf(" | %s\n", detail_status(detail));
     }
-    puts("/details 编号查看完整命令与输出；--page 页码翻页；--last查看最近一条。");
+    puts("输入 /details help 查看详情用法。");
 }
 
 static int input_event(void)
@@ -327,8 +337,10 @@ int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType req
             return -1;
         }
     }
-    terminal_write(stdout, (const unsigned char *)json_object_get_string(text),
-                   (size_t)json_object_get_string_len(text));
+    if (!frame->stream) {
+        terminal_write(stdout, (const unsigned char *)json_object_get_string(text),
+                       (size_t)json_object_get_string_len(text));
+    }
     putchar('\n');
     for (size_t index = 0; index < json_object_array_length(sources); ++index) {
         json_object *source = json_object_array_get_idx(sources, index);
@@ -346,6 +358,49 @@ int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType req
     return 0;
 }
 
+static void manage_documents(const ClientOptions *options, const char *argument, size_t length)
+{
+    if (length == 0 || (length == 4 && memcmp(argument, "help", 4) == 0)) {
+        puts("/docs list                    列出文档编号、路径和片段数\n"
+             "/docs import <文件或目录>      导入 PDF 或 Markdown\n"
+             "/docs update <编号> <文件>     显式替换已有文档\n"
+             "/docs remove <编号>           从文档库移除整份文档\n"
+             "路径可含空格，直接输入即可。仅支持同机部署的非默认文档库。");
+        return;
+    }
+    if (!options->local_policy) {
+        fputs("当前客户端未启用本地文档管理。\n", stderr);
+        return;
+    }
+    const char *helper = getenv("RAGENT_DOCS_HELPER");
+    if (helper == NULL || helper[0] != '/') {
+        fputs("文档管理入口未配置，请使用项目安装的 ragent。\n", stderr);
+        return;
+    }
+    char *command = strndup(argument, length);
+    if (command == NULL) {
+        fputs("无法读取文档指令。\n", stderr);
+        return;
+    }
+    char port[16];
+    snprintf(port, sizeof(port), "%u", options->port);
+    char *args[] = {"/bin/bash", (char *)helper, (char *)options->host, port, command, NULL};
+    pid_t child;
+    fflush(stdout);
+    int result = posix_spawn(&child, args[0], NULL, NULL, args, environ);
+    free(command);
+    if (result != 0) {
+        fprintf(stderr, "无法启动文档管理入口：%s\n", strerror(result));
+        return;
+    }
+    while (waitpid(child, NULL, 0) < 0) {
+        if (errno != EINTR) {
+            perror("等待文档管理进程");
+            return;
+        }
+    }
+}
+
 static void print_help(void)
 {
     puts("指令          说明\n"
@@ -353,10 +408,10 @@ static void print_help(void)
          "/chat         模型对话，可自主联网，不操作工作区\n"
          "/rag          检索 Linux 知识库后回答，并显示来源\n"
          "/cmd          调用操作工具并解释结果\n"
-         "/back         返回 Agent 模式\n"
          "/details      查看本次会话的本地执行记录\n"
          "/permissions  切换执行权限：逐项确认 / 自动执行\n"
-         "/whitelist    管理宿主机观察白名单，可接自然语言\n"
+         "/rules        管理命令规则，可接自然语言\n"
+         "/docs         管理导入的 PDF 和 Markdown\n"
          "/status       查看会话、模型用量和执行权限\n"
          "/clear        清屏\n"
          "/help         显示帮助\n"
@@ -366,14 +421,8 @@ static void print_help(void)
          "Ctrl+U      清空整行输入\n"
          "Ctrl+C      取消当前输入或任务，返回提示符\n"
          "Ctrl+D      输入为空时退出\n"
-         "\n使用说明\n"
-         "直接输入问题使用当前模式；默认Agent模式自动选择工具。\n"
-         "工作区是启动客户端时所在的目录；更换工作区需退出后在新目录启动。\n"
-         "命令确认：y/yes/是执行，n/no/否或空行取消；输入?可先追问。\n"
-         "通过策略校验的只读命令直接执行，其余命令默认逐项确认。\n"
-         "/permissions切换其余命令的确认方式，仅本次会话有效；白名单变更始终确认。\n"
-         "工具中间输出默认隐藏；/details列摘要，/details 编号查看完整命令和输出。\n"
-         "每页10条，默认最近一页；/details --page 页码翻页，--last查看最近一条。");
+         "\n"
+         "输入 /rules help、/docs help、/details help 或 /permissions help 查看用法。");
 }
 
 int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
@@ -524,16 +573,39 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         if (mode_command) {
             continue;
         }
+        if (command_length == strlen("/docs") &&
+            memcmp(line + command_start, "/docs", command_length) == 0) {
+            manage_documents(options, argument, argument_length);
+            *ui->interrupted = 0;
+            continue;
+        }
         if (command_length == strlen("/details") &&
             memcmp(line + command_start, "/details", command_length) == 0) {
             display_details(client, argument, argument_length);
             continue;
         }
-        if (command_length == strlen("/whitelist")
-            && memcmp(line + command_start, "/whitelist", command_length) == 0) {
+        if (command_length == strlen("/rules") &&
+            memcmp(line + command_start, "/rules", command_length) == 0) {
             if (client_whitelist_command(client, options, argument, argument_length) < 0) {
                 free(line);
                 return -1;
+            }
+            continue;
+        }
+        if (command_length == strlen("/permissions") &&
+            memcmp(line + command_start, "/permissions", command_length) == 0) {
+            if (argument_length == 4 && memcmp(argument, "help", 4) == 0) {
+                puts("/permissions 切换普通容器命令的逐项确认 / 自动执行，仅在本次会话生效。\n"
+                     "启动时默认逐项确认。只读观察和精确匹配的放行规则直接执行，"
+                     "危险规则和配置变更始终确认，禁止规则直接拦截。\n"
+                     "确认时输入 y/yes/是执行，输入 n/no/否或空行取消。"
+                     "支持追问时可输入 ?。");
+            } else if (argument_length == 0) {
+                bool required = client_toggle_permissions(client);
+                puts(required ? "当前执行权限：逐项确认（本次会话有效）" :
+                    "当前执行权限：自动执行（本次会话有效）");
+            } else {
+                puts("权限参数无效，输入 /permissions help 查看用法。");
             }
             continue;
         }
@@ -546,17 +618,9 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
             memcmp(line + command_start, "/exit", command_length) == 0) {
             break;
         }
-        if (command_length == strlen("/back") &&
-            memcmp(line + command_start, "/back", command_length) == 0) {
-            mode = CLIENT_MODE_AGENT;
-        } else if (command_length == strlen("/permissions") &&
-                   memcmp(line + command_start, "/permissions", command_length) == 0) {
-            bool required = client_toggle_permissions(client);
-            puts(required ? "当前执行权限：逐项确认（本次会话有效）；只读直接执行，其余命令确认" :
-                "当前执行权限：自动执行（本次会话有效）");
-        } else if ((command_length == strlen("/help") &&
-                    memcmp(line + command_start, "/help", command_length) == 0) ||
-                   (command_length == 1 && line[command_start] == '/')) {
+        if ((command_length == strlen("/help") &&
+             memcmp(line + command_start, "/help", command_length) == 0) ||
+            (command_length == 1 && line[command_start] == '/')) {
             print_help();
         } else if (command_length == strlen("/clear") &&
                    memcmp(line + command_start, "/clear", command_length) == 0) {

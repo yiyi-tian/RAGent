@@ -1,4 +1,4 @@
-"""验证断连跳过排队调用并中止占用工作线程的HTTP传输。"""
+"""验证上游传输并行以及客户端断连后的回收。"""
 
 import json
 import os
@@ -8,7 +8,6 @@ from tools.http_protocol import frame, receive
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16,6 +15,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 @unittest.skipUnless(os.environ.get("RAGENT_SERVER"), "需要C服务")
 class DisconnectTests(unittest.TestCase):
     def test_queued_request_is_not_executed_after_disconnect(self):
+        self.run_upstream_case(overlap=False)
+
+    def test_fast_request_finishes_while_another_transfer_is_pending(self):
+        self.run_upstream_case(overlap=True)
+
+    def run_upstream_case(self, *, overlap: bool):
         entered = threading.Event()
         release = threading.Event()
         requests = []
@@ -51,7 +56,7 @@ class DisconnectTests(unittest.TestCase):
                     json.dumps(
                         {
                             "port": 0,
-                            "worker_threads": 1,
+                            "worker_threads": 2 if overlap else 1,
                             "agent_url": f"http://127.0.0.1:{upstream.server_port}/agent",
                             "agent_timeout_ms": 10000,
                         }
@@ -71,17 +76,19 @@ class DisconnectTests(unittest.TestCase):
                         body = b'{"query":"blocked"}'
                         first.sendall(frame(1, 1, body))
                         self.assertTrue(entered.wait(3))
-                        body = b'{"query":"must-not-run"}'
-                        first.sendall(frame(1, 2, body))
-                    started = time.monotonic()
-                    with socket.create_connection(("127.0.0.1", port), timeout=3) as second:
-                        second.settimeout(3)
-                        body = b'{"query":"new"}'
-                        second.sendall(frame(1, 1, body))
-                        kind, _, response = receive(second)
-                        self.assertEqual(kind, 100)
-                        self.assertEqual(response["text"], "ok")
-                    self.assertLess(time.monotonic() - started, 3)
+                        if not overlap:
+                            body = b'{"query":"must-not-run"}'
+                            first.sendall(frame(1, 2, body))
+                            first.close()
+                        with socket.create_connection(("127.0.0.1", port), timeout=3) as second:
+                            body = b'{"query":"new"}'
+                            second.sendall(frame(1, 1, body))
+                            kind, _, response = receive(second)
+                            self.assertEqual(kind, 100)
+                            self.assertEqual(response["text"], "ok")
+                        if overlap:
+                            release.set()
+                            self.assertEqual(receive(first)[0], 100)
                     self.assertEqual(requests, ["blocked", "new"])
         finally:
             release.set()

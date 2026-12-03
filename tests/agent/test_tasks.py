@@ -73,13 +73,25 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                         {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "search"},
                     ],
                 ),
-                AIMessage(content="有证据的说明"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "again"}
+                    ],
+                ),
+                AIMessage(content="有证据的说明[证据1]。重复引用[证据1]，无效引用[证据99]。"),
             ]
         )
 
         async def retrieve(query):
             self.assertIn("查看项目再修改", query)
-            return {"text": "手册证据", "sources": [{"source": "pwd(1)"}]}
+            return {
+                "text": "手册证据",
+                "sources": [
+                    {"source": "pwd(1)", "chunk_id": "pwd", "text": "手册证据", "score": 0.9},
+                    {"source": "meeting.pdf", "chunk_id": "pdf", "text": "会议", "score": 0.5},
+                ],
+            }
 
         proposal = await advance_task(self.task("agent"), model, retrieve)
         final = await advance_task(
@@ -90,7 +102,10 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         )
         results = [message for message in model.messages[1] if isinstance(message, ToolMessage)]
         self.assertEqual([message.tool_call_id for message in results], ["command", "search"])
-        self.assertEqual(final["sources"], [{"source": "pwd(1)"}])
+        repeated = model.messages[2][-1]
+        self.assertIsInstance(repeated, ToolMessage)
+        self.assertIn("[证据1] pwd(1)", repeated.content)
+        self.assertEqual([source["chunk_id"] for source in final["sources"]], ["pwd"])
 
     async def test_cancel_never_calls_model_again(self):
         model = Script(
@@ -357,12 +372,17 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                         }
                     ],
                 ),
-                AIMessage(content="重定向会覆盖已有目标。"),
+                AIMessage(content="重定向会覆盖已有目标[证据1]。"),
             ]
         )
 
         async def retrieve(query):
-            return {"text": "重定向说明", "sources": [{"source": "bash(1)"}]}
+            return {
+                "text": "重定向说明",
+                "sources": [
+                    {"source": "bash(1)", "chunk_id": "bash", "text": "重定向说明", "score": 0.9}
+                ],
+            }
 
         final = await advance_task(
             new_question_task(parent, "write", "解释重定向"), model, retrieve

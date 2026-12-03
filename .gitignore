@@ -17,3 +17,6 @@ __pycache__/
 # Python 安装与打包产物
 *.egg-info/
 /dist/
+
+# 多机部署测试配置文件
+ragent-haproxy-test.cfg

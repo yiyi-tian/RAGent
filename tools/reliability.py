@@ -20,7 +20,7 @@ import uuid
 from aiohttp import web
 from rag.services import Qdrant, ServiceError, configured_services, request_json
 from ragent.__main__ import create_app
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from tools.controlled_scale import ControlledModel
 from tools.diagnose_retrieval import cached_queries
 from tools.performance_common import percentile
@@ -170,11 +170,11 @@ class FrozenEmbedding:
         self.case_ids = [case["id"] for case, _ in selected]
         self.vectors = {case["query"]: vector for case, vector in selected}
 
-    def embed(self, texts):
-        if len(texts) != 1 or texts[0] not in self.vectors:
+    async def embed(self, query):
+        if query not in self.vectors:
             raise ValueError("受控测试只允许冻结查询")
-        time.sleep(0.6)
-        return [self.vectors[texts[0]]]
+        await asyncio.sleep(0.6)
+        return self.vectors[query]
 
 
 @asynccontextmanager
@@ -280,8 +280,7 @@ def resources(pid):
 
 async def faults(directory, embedding, store, container):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=frozen.embed)
     model = ControlledModel(32, 0.01)
     results = []
     try:
@@ -486,8 +485,9 @@ async def process_faults(directory):
 
 async def native_smoke(directory, embedding, store):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store, workers=16)
+    retrieve = AsyncManualRetriever(
+        embedding, store, workers=16, cache_ttl=0, embed_query=frozen.embed
+    )
     model = ControlledModel(64, 0.01)
     try:
         async with harness(directory, retrieve, model, 128) as (port, _, _):
@@ -523,8 +523,7 @@ async def native_smoke(directory, embedding, store):
 
 async def soak(args, directory, embedding, store):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=frozen.embed)
     model = ControlledModel(args.concurrency, 2)
     slots = asyncio.Semaphore(32)
     counts = Counter()

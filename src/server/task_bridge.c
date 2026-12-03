@@ -293,6 +293,9 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             strcpy(parent->continuation, bridge->continuation);
             bridge->state = NULL;
         }
+        if (bridge->question_depth != 0 || request->type != MESSAGE_COMMAND_RESULT) {
+            request->stream = false;
+        }
         request->type = bridge->mode;
     }
     bridge->waiting = false;

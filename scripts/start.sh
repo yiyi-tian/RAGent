@@ -19,9 +19,6 @@ for argument in "$@"; do
         --deploy)
             deploy=true
             ;;
-        --skip-import|--yes)
-            echo '该兼容参数已不再需要；部署默认使用快照，不执行付费入库。' >&2
-            ;;
         *)
             echo '未知参数，使用 --help 查看帮助。' >&2
             exit 1
@@ -63,7 +60,7 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
 
 if [[ $deploy == true ]]; then
     missing_packages=()
-    for package in build-essential cmake pkg-config libjson-c-dev libcurl4-openssl-dev \
+    for package in build-essential cmake pkg-config libjson-c-dev libyaml-dev libcurl4-openssl-dev \
         libreadline-dev python3-venv curl coreutils passwd grep procps systemd; do
         package_status=$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)
         if [[ $package_status != 'install ok installed' ]]; then
@@ -102,24 +99,32 @@ if url.scheme != 'http' or url.hostname != '127.0.0.1' or url.path != '/tasks':
     raise SystemExit('配置中的 Agent 必须为本机 http://127.0.0.1:端口/tasks')
 if config['host'] not in ('127.0.0.1', '0.0.0.0'):
     raise SystemExit('本机脚本要求 C 服务监听 127.0.0.1 或 0.0.0.0')
-print(config['port'], url.port or 80)
+print(config['host'], config['port'], url.port or 80)
 PY
 )
-read -r server_port agent_port <<< "$connection_settings"
-python3 - "$server_port" "$agent_port" <<'PY'
+read -r server_host server_port agent_port <<< "$connection_settings"
+python3 - "$server_host" "$server_port" "$agent_port" <<'PY'
+import errno
 import socket
 import sys
-for value in sys.argv[1:]:
+
+server_host, server_port, agent_port = sys.argv[1:]
+if server_port == agent_port:
+    raise SystemExit('C 与 Python 服务不能使用相同端口')
+for host, value in ((server_host, server_port), ('127.0.0.1', agent_port)):
     port = int(value)
     if not 1 <= port <= 65535:
         raise SystemExit('配置端口必须在 1 至 65535 之间')
     with socket.socket() as listener:
+        # 与实际服务保持一致，允许在上次连接处于 TIME_WAIT 时重新监听。
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            listener.bind(('127.0.0.1', port))
-        except OSError:
-            raise SystemExit(f'端口 {port} 已占用，请先停止现有服务')
-if sys.argv[1] == sys.argv[2]:
-    raise SystemExit('C 与 Python 服务不能使用相同端口')
+            listener.bind((host, port))
+            listener.listen(1)
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise SystemExit(f'端口 {port} 已占用，请先停止现有服务') from error
+            raise SystemExit(f'无法监听 {host}:{port}：{error}') from error
 PY
 
 if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:6333/healthz >/dev/null 2>&1; then
@@ -266,11 +271,11 @@ else
 fi
 printf '启动耗时：%s\n' "$startup_duration" | tee "$run_dir/startup-time.txt"
 echo '服务已就绪，请保持当前终端运行（Ctrl+C 终止服务）'
-echo '另启终端进入任意目录后运行：'
+echo '另开 Bash 终端，在任务目录运行：'
 if [[ "$server_port" == 9000 ]]; then
-    echo '~/.local/bin/ragent'
+    echo 'ragent'
 else
-    printf '~/.local/bin/ragent --host 127.0.0.1 --port %s\n' "$server_port"
+    printf 'ragent --host 127.0.0.1 --port %s\n' "$server_port"
 fi
 printf '服务日志：%s\n' "$run_dir"
 # 任意服务退出时清理另一个服务；Qdrant 及其数据卷保持原状。

@@ -1,5 +1,6 @@
 """独立文档集合的原子发布与在线查询；man集合不参与发布操作。"""
 
+import hashlib
 import os
 import re
 import uuid
@@ -7,9 +8,11 @@ import uuid
 from .documents import VERSION
 from .services import Qdrant, ServiceError, request_json
 
+DEFAULT_DOCUMENT_COLLECTION = "linux_documents_v1"
+
 
 def document_collection() -> str:
-    name = os.environ.get("RAGENT_DOCUMENTS_COLLECTION", "linux_documents_v1")
+    name = os.environ.get("RAGENT_DOCUMENTS_COLLECTION") or DEFAULT_DOCUMENT_COLLECTION
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", name):
         raise ValueError("文档集合别名须为1至60位字母、数字、下划线或横线")
     if name == os.environ.get("RAGENT_QDRANT_COLLECTION", "linux_manual_en_v1"):
@@ -32,6 +35,10 @@ class DocumentStore(Qdrant):
         self.alias = collection
         self.embedding_url = embedding_url
 
+    def identity(self) -> str:
+        value = f"{self.base_url}\n{self.alias}\n{self.embedding_url}\n{self.model}"
+        return hashlib.sha256(value.encode()).hexdigest()
+
     def control(self, method: str, path: str, data=None) -> dict:
         headers = {}
         if os.environ.get("RAGENT_QDRANT_API_KEY"):
@@ -43,7 +50,14 @@ class DocumentStore(Qdrant):
 
     def current(self) -> str | None:
         """尚未导入返回None；接口故障、非法别名或同名普通集合均抛出ServiceError。"""
-        result = self.control("GET", "/aliases")
+        name = self.find_generation(self.control("GET", "/aliases"))
+        if name is not None:
+            return name
+        if self._call("GET", allow_missing=True) is not None:
+            raise ServiceError("文档逻辑名称已被普通集合占用，不能原子发布")
+        return None
+
+    def find_generation(self, result: dict) -> str | None:
         try:
             for item in result["result"]["aliases"]:
                 if item["alias_name"] == self.alias:
@@ -56,8 +70,6 @@ class DocumentStore(Qdrant):
                     return name
         except (KeyError, TypeError) as error:
             raise ServiceError("Qdrant别名清单格式错误") from error
-        if self._call("GET", allow_missing=True) is not None:
-            raise ServiceError("文档逻辑名称已被普通集合占用，不能原子发布")
         return None
 
     def generation(self, name: str) -> Qdrant:
@@ -130,7 +142,10 @@ class DocumentStore(Qdrant):
             return []
         store = self.generation(name)
         self.validate(store, len(vector))
-        matches = store.search(vector, max(10, limit))
+        return self.select_matches(store.search(vector, max(10, limit)), limit)
+
+    @staticmethod
+    def select_matches(matches, limit):
         result = []
         seen = set()
         for match in matches:

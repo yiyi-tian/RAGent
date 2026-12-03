@@ -348,7 +348,7 @@ os.execv(sys.argv[1], sys.argv[1:])
     def test_client_repl(self):
         script = (
             "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n"
-            "/back\n/cmd\n/list\nthird\n/back\n/status\n/exit\n"
+            "/agent\n/cmd\n/list\nthird\n/agent\n/status\n/exit\n"
         )
         result = self.client(input=script)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -366,7 +366,12 @@ os.execv(sys.argv[1], sys.argv[1:])
             if re.match(r"^/[a-z]+\s{2,}", line):
                 help_rows.append(line)
         self.assertEqual(len(help_rows), 12)
-        self.assertTrue(any(row.startswith("/whitelist") for row in help_rows))
+        self.assertTrue(any(row.startswith("/rules") for row in help_rows))
+        docs_help = next(row for row in help_rows if row.startswith("/docs"))
+        self.assertNotIn("/docs help", docs_help)
+        self.assertIn(
+            "输入 /rules help、/docs help、/details help 或 /permissions help", result.stdout
+        )
         for row in help_rows:
             command, description = row.split(maxsplit=1)
             self.assertEqual(row, f"{command:<14}{description}")

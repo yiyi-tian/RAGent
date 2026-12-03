@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from rag.document_cli import main
 from rag.document_import import preview, synchronize
+from rag.document_manage import inventory, manage, prepare_changes
 from rag.document_store import DocumentStore
 from rag.documents import scan_documents
 from rag.manual_import import VectorCache, import_lock
@@ -137,6 +138,48 @@ class DocumentImportTests(unittest.TestCase):
 
     def write(self, text="mdkey00 first"):
         (self.source / "guide.md").write_text("# 测试\n\n" + text)
+
+    def test_interactive_management_updates_and_removes_only_selected_document(self):
+        self.write()
+        extra = self.source / "extra.md"
+        extra.write_text("# 其他手册\n\nextra 文档。")
+        renamed = self.source / "新版手册.md"
+
+        def publish(verb, argument):
+            previous = self.store.current()
+            entries = inventory(self.store, previous)
+            report = prepare_changes(verb, str(argument), entries, self.cache)
+            changes = preview(
+                report, {key: value["revision"] for key, value in entries.items()}, self.cache
+            )
+            result = synchronize(report, self.cache, self.embedding, self.store, previous, changes)
+            return inventory(self.store, result["generation"])
+
+        entries = publish("import", self.source)
+        entry = next(value for value in entries.values() if value["path"].endswith("guide.md"))
+        identifier = f"doc-{entry['document_id']}"
+        with self.assertRaisesRegex(ValueError, "/docs update"):
+            publish("import", self.source / "guide.md")
+
+        renamed.write_text("# 新版手册\n\nmdkey09 更新后的文档。")
+        entries = publish("update", f"{identifier} {renamed}")
+        self.assertEqual(len(entries), 2)
+        updated = next(value for value in entries.values() if value["path"] == str(renamed))
+        self.assertEqual(updated["document_id"], entry["document_id"])
+        self.assertNotEqual(updated["revision"], entry["revision"])
+        entries = publish("remove", identifier)
+        self.assertEqual([value["path"] for value in entries.values()], [str(extra)])
+        self.assertTrue(renamed.is_file())
+
+    def test_interactive_management_protects_default_collection(self):
+        for value in ("", "linux_documents_v1"):
+            with (
+                patch.dict(os.environ, {"RAGENT_DOCUMENTS_COLLECTION": value}),
+                patch("rag.document_manage.configured_services") as configured,
+            ):
+                with self.assertRaisesRegex(ValueError, "非默认名称"):
+                    manage(Path("unused.json"), "127.0.0.1", 9000, "list", "")
+                configured.assert_not_called()
 
     def test_repeated_import_update_delete_and_rename(self):
         self.write()

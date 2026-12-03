@@ -209,6 +209,55 @@ def parse_isolated(raw: bytes, suffix: str) -> tuple[list[dict], list[str]]:
     return data["chunks"], data["warnings"]
 
 
+def load_document(path: Path, relative: str, cache) -> dict:
+    if path.suffix.lower() not in SUFFIXES:
+        raise ValueError("仅支持 PDF 和 Markdown")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        status = os.fstat(stream.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_FILE_BYTES:
+            raise ValueError("只支持不超过50 MiB的普通文件")
+        raw = stream.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError("文件超过50 MiB")
+    digest = hashlib.sha256(raw).hexdigest()
+    parser = "pypdf" if path.suffix.lower() == ".pdf" else "markdown-it-py"
+    parser_version = parser + "-" + version(parser)
+    revision = hashlib.sha256(
+        (VERSION + parser_version + path.suffix.lower() + digest).encode()
+    ).hexdigest()
+    key = hashlib.sha256((relative + revision).encode()).hexdigest()
+    chunks = cache.get(key)
+    if chunks is None:
+        parsed, notes = parse_isolated(raw, path.suffix.lower())
+        chunks = []
+        for index, part in enumerate(parsed):
+            location = (
+                f"第{part['page']}页"
+                if "page" in part
+                else (f"{part['section'] or '正文'}，" f"行{part['line_start']}–{part['line_end']}")
+            )
+            chunks.append(
+                {
+                    **part,
+                    "source": f"{relative}，{location}",
+                    "source_path": relative,
+                    "document_id": str(uuid.uuid5(NAMESPACE, relative)),
+                    "document_revision": revision,
+                    "document_sha256": digest,
+                    "document_type": ("pdf" if path.suffix.lower() == ".pdf" else "markdown"),
+                    "chunking_version": VERSION,
+                    "parser_version": parser_version,
+                    "chunk_id": str(uuid.uuid5(NAMESPACE, f"{relative}\n{revision}\n{index}")),
+                    "warnings": notes if index == 0 else [],
+                }
+            )
+        cache.put(key, chunks)
+    if not chunks:
+        raise ValueError("文档分块缓存为空，请删除对应文档缓存后重试")
+    return {"revision": revision, "chunks": chunks}
+
+
 def scan_documents(root: Path, cache) -> dict:
     root = root.resolve(strict=True)
     if not root.is_dir():
@@ -236,59 +285,10 @@ def scan_documents(root: Path, cache) -> dict:
                 continue
             relative = path.relative_to(root).as_posix()
             try:
-                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(descriptor, "rb") as stream:
-                    status = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_FILE_BYTES:
-                        raise ValueError("只支持不超过50 MiB的普通文件")
-                    raw = stream.read(MAX_FILE_BYTES + 1)
-                if len(raw) > MAX_FILE_BYTES:
-                    raise ValueError("文件超过50 MiB")
-                digest = hashlib.sha256(raw).hexdigest()
-                parser = "pypdf" if path.suffix.lower() == ".pdf" else "markdown-it-py"
-                parser_version = parser + "-" + version(parser)
-                revision = hashlib.sha256(
-                    (VERSION + parser_version + path.suffix.lower() + digest).encode()
-                ).hexdigest()
-                key = hashlib.sha256((relative + revision).encode()).hexdigest()
-                chunks = cache.get(key)
-                if chunks is None:
-                    parsed, notes = parse_isolated(raw, path.suffix.lower())
-                    chunks = []
-                    for index, part in enumerate(parsed):
-                        location = (
-                            f"第{part['page']}页"
-                            if "page" in part
-                            else (
-                                f"{part['section'] or '正文'}，"
-                                f"行{part['line_start']}–{part['line_end']}"
-                            )
-                        )
-                        chunks.append(
-                            {
-                                **part,
-                                "source": f"{relative}，{location}",
-                                "source_path": relative,
-                                "document_id": str(uuid.uuid5(NAMESPACE, relative)),
-                                "document_revision": revision,
-                                "document_sha256": digest,
-                                "document_type": (
-                                    "pdf" if path.suffix.lower() == ".pdf" else "markdown"
-                                ),
-                                "chunking_version": VERSION,
-                                "parser_version": parser_version,
-                                "chunk_id": str(
-                                    uuid.uuid5(NAMESPACE, f"{relative}\n{revision}\n{index}")
-                                ),
-                                "warnings": notes if index == 0 else [],
-                            }
-                        )
-                    cache.put(key, chunks)
-                if not chunks:
-                    raise ValueError("文档分块缓存为空，请删除对应文档缓存后重试")
-                for note in chunks[0]["warnings"]:
+                document = load_document(path, relative, cache)
+                documents[relative] = document
+                for note in document["chunks"][0]["warnings"]:
                     warnings.append({"source": relative, "message": note})
-                documents[relative] = {"revision": revision, "chunks": chunks}
             except (OSError, ValueError) as error:
                 failures.append({"source": relative, "message": str(error)[:1000]})
     return {"root": str(root), "documents": documents, "failures": failures, "warnings": warnings}

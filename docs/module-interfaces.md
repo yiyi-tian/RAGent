@@ -11,7 +11,7 @@ HTTP接口以[协议规范](protocol.md)为准。
 | `src/client/options.c` | 启动参数校验与模式映射 |
 | `src/client/transport.c` | Socket、HTTP收发、超时及命令提案的协议往返 |
 | `src/client/session.c` | 工作区注册、命令执行续行、取消重连、执行记录所有权 |
-| `src/client/whitelist.c` | 本地白名单指令、差异展示和强制确认 |
+| `src/client/whitelist.c` | 本地 `/rules` 指令、变更预览和确认 |
 | `src/client/ui.c` | Readline、交互指令、回答与详情展示、颜色和累计耗时 |
 | `src/server/main.c` | 命令行入口，解析配置并启动服务 |
 | `src/server/config.c` | 默认配置、JSON配置和命令行参数校验 |
@@ -35,22 +35,19 @@ HTTP接口以[协议规范](protocol.md)为准。
 连接与已提交任务共同持有引用计数取消状态。连接销毁后，排队任务取出时直接释放，
 运行中的 libcurl 请求通过进度回调中止；迟到结果仍按 connection_id 丢弃。
 
-HTTP 配置在线程启动前复制，调用期间不变。C 工作线程使用 libcurl 调用 Agent，
+HTTP 配置在线程启动前复制，调用期间不变。C 上游 I/O 线程使用 libcurl multi 调用 Agent，
 限制响应为 1 MiB，并检查 HTTP 状态、JSON 字段及错误码。返回的 Frame 仍由调用方释放。
 未配置 agent_url 时使用固定响应处理器。
 
 ## 内部 HTTP 接口
 
-Python 默认监听 `127.0.0.1:9001`，提供 `POST /agent`：
-
-HTTP服务使用uvloop事件循环；单进程与固定多进程入口采用相同的事件循环实现。
+Python 默认监听 `127.0.0.1:9001`，在 `uvloop` 上提供 `POST /agent` 和 `POST /tasks`。
 
 `--workers 1..4`（环境变量 `RAGENT_AGENT_WORKERS`，默认1）设置固定HTTP工作进程数。
-各进程使用同一端口，独立持有模型客户端和检索线程池。全量库按需读取上下文，小集合可持有只读索引。
-模型并发与检索线程
-配置表示整组总量，启动时均分，余数按进程序号分配；不因增加进程而倍增上游并发。
-整组资源初始化并开始监听后才报告启动完成；任一工作进程异常退出时停止整组，交由启动方
-重新启动，不在请求中隐式重试。C网络线程按公开HTTP接口接入客户端。
+多进程入口通过 `forkserver` 预加载 Agent 依赖。事件循环及在线客户端由各工作进程自行创建。
+各进程使用同一端口，独立持有模型客户端和异步检索连接池。全量库按需读取上下文，小集合可持有只读索引。
+模型和检索并发按进程均分整组总量。全部进程开始监听后才报告就绪，任一工作进程异常退出时停止整组。
+部署模板默认使用 4 个工作进程，完整参数见[并发配置](performance-concurrency.md#当前配置与运行)。
 
 ```json
 {"request_id":"1","mode":"rag","query":"如何列出隐藏文件？"}
@@ -83,45 +80,43 @@ RAG 和已调用检索的 AGENT 会加入只依据证据作答的
 
 | 模式 | 工具策略 |
 |---|---|
-| CHAT | 无工具 |
+| CHAT | 模型原生联网，无本地函数工具 |
 | RAG | 编排层强制检索后提供证据，不插入伪造的模型工具调用 |
-| CMD | run_command命令提案 |
-| AGENT | search_linux_manual 与run_command |
+| CMD | `run_command` 命令提案及模型原生联网 |
+| AGENT | `search_linux_manual`、`run_command` 及模型原生联网 |
 
 每请求模型调用上限由`RAGENT_MAX_MODEL_CALLS`配置，每轮最多4个工具。服务总时限默认 120 秒，可通过
 `--request-timeout` 设置；无成功结果时总超时返回错误，有成功工具结果时返回未完成摘要。
-达到调用限制返回限制说明及已有摘要。请求结束不保留跨请求会话。
+达到调用限制时返回已有摘要。客户端携带会话历史，需要确认的任务按续行协议传递状态。
 
 ## 模型与检索
 
 `--model mock|deepseek` 选择模型，默认 mock。DeepSeek 适配器使用 LangChain
-ChatOpenAI，按模式绑定工具，采用非流式、非思考模式，不自动重试，默认并发上限为 32，可用 RAGENT_MODEL_CONCURRENCY 设置。
-检索使用独立固定线程池，默认 8 个线程，可用 RAGENT_RETRIEVAL_WORKERS 设置；
-创建者负责在服务退出时关闭检索器并回收线程。
+ChatOpenAI。工具决策轮先收集结果，协商后逐段输出最终正文，定稿调用计入原有上限。
+原生联网与函数工具并用时启用低强度思考。模型请求不自动重试。
+在线检索使用 aiohttp 连接池，模型与检索并发见[配置表](performance-concurrency.md#当前配置与运行)。
+服务退出时关闭连接池；离线入库继续使用同步 HTTP。
 环境变量见 `.env.example`；启动时由 shell 导出。配置缺失或非法时启动失败。
 空回答、非法工具参数与输出截断形成明确错误。
 
 `--retrieval mock|qdrant` 选择检索，默认 mock。在线适配器调用
-`rag.search.search_linux_manual(query, embedding, store, limit=5, documents=None)`，在工作线程执行同步
-Embedding 与 Qdrant HTTP 请求，避免阻塞事件循环。来源仅投影为协议字段，不泄露内部路径。
-模型证据逐条标注序号及手册或文档来源，避免从正文猜测来源。
+`rag.async_search.AsyncSearch`，异步请求 Embedding 与 Qdrant。来源仅投影为协议字段，不泄露内部路径。
+检索片段按任务分配稳定引用编号，终态只返回正文引用的有效来源。
 默认 `linux_manual_en_v1 + context` 在启动时校验完整同步状态，一次查询Embedding后，分别
 查询段落和条目两种粒度各前 20 条，通过原文位置关联并融合排名，再补齐语境返回最多
 5 条。chunk_id 为锚点，text 可包含同源相关块，score 为排名融合相关性分数。
 全量英文库按命中块关联最多读取两层上下文，不预载全部正文；已有小集合仍支持只读内存索引。
 单粒度集合的context策略仍使用余弦分数。更新集合后需重启Python服务；
 vector策略不加载索引，直接执行单路向量检索。HTTP和在线检索返回字段不变。
-空结果提供未找到资料的说明。请求截止时间与取消状态通过 Context 传播到检索线程；
-每次 HTTP 调用使用剩余时限，分段读取及下一次调用前再次检查。已阻塞的同步调用
-只能等待返回或 Socket 超时，不能强行终止线程；取消后不会继续后续云端调用。
+空结果提供未找到资料的说明。在线 HTTP 请求使用剩余时限，任务取消时释放连接和检索名额。
 
 离线入库不使用 LangChain，不参与在线请求处理，负责抽取、分块、来源元数据和向量写入。
 集合一致性、重复导入和快照操作见[知识库说明](rag.md)。
 
-## 配置与待实现边界
+## 配置与请求时限
 
-`config/agent.json` 配置网络、线程池和 Python HTTP 地址，agent_timeout_ms 为 125 秒，包含入队后的等待和 HTTP 执行。
-模型和检索方式由 Python 启动参数选择。真实入口客户端需使用 `--timeout-ms 130000`。
+`config/agent.json` 配置网络、上游槽位和 Python HTTP 地址，agent_timeout_ms 为 125 秒，包含入队后的等待和 HTTP 执行。
+模型和检索由 Python 启动参数选择。客户端等待默认 130 秒，可用 `--timeout-ms` 调整。
 模型单次超时与 Token 上限由环境提供。不带配置文件启动 C 服务时使用固定响应。
 
 命令边界见[命令执行](command-policy.md)，不提升宿主机权限。
@@ -133,7 +128,7 @@ C HTTP 使用剩余时限，Python 模型信号量等待与工具循环均计入
 HTTP 调用方断开会取消 Python 请求。已提交云端的调用可能仍产生用量，取消不保证
 撤销远端执行；写工具需单独落实取消与回收语义。
 
-CLI在线服务持有的模型客户端、检索线程池与执行器在应用退出时关闭；模型初始化失败时回收已创建的检索器。
+CLI在线服务持有的模型客户端、检索连接池与执行器在应用退出时关闭；模型初始化失败时回收已创建的检索器。
 通过 `create_app` 注入的共享资源由调用者管理，应用不自动关闭。模型异步客户端关闭失败时，
 仍释放同步客户端并保留原异常。
 
@@ -157,11 +152,11 @@ Python返回 `kind=command_proposal`、commands和私有state。C网络线程保
 避免元数据命令全量扫描工作区；容器挂载后核对工作区设备号与inode。
 命令结果包含status、effect、exit_code及cleanup_failed；execution标识执行生命周期，effect标识变更确定性；正常非零退出可交回模型分析，
 中断或清理失败停止自动续行，不得声称回滚。`run_command(command, cwd=".")`只提出命令，不接收批准或凭证。
-`container_command`接收固定的执行截止时间，使用桥接网络、不注入宿主机凭证。
+`container_command` 接收固定的执行截止时间。普通容器使用桥接网络，精确放行使用无网络容器。
 `local_command`通过借用结果的回调交付原始输出；客户端按记录复制输出，每条最多64 KiB，会话内保留，
 不在执行函数内直接打印。`/details`仅访问本地缓存。
-所有命令执行前完整显示原文与风险；通过策略的只读观察直接执行，其余默认逐项确认；
-`/permissions`仅切换本地会话的确认要求，不改变分级及执行环境；执行使用同一原始命令字符串。
+命令执行前展示原文与风险。`/permissions` 只切换普通容器命令的会话确认方式。
+精确放行以解析后的参数直接执行。其他容器调用使用原始命令字符串。
 最终回答使用同一任务的模型续行，不新增判断或润色调用。
 HTTP消息与续行流程见[协议](protocol.md)。
 
@@ -214,30 +209,23 @@ RAG只保留普通对话摘要，不恢复历史网页内容或原生联网记�
 
 ## PDF/Markdown文档库
 
-离线`ragent-documents import`解析文件并镜像同步独立文档别名；实现与用法以[知识库文档](rag.md)为准。
-man集合及快照维持原协议；文档集合使用独立格式版本、相对路径标识和解析版本，
-复用向量缓存，在新集合验证完成后原子切换别名，失败不发布半成品。
+同机客户端的 `/docs` 管理服务所用的非默认文档库，保留稳定文档编号。
+`ragent-documents import` 提供目录镜像同步。两种入口均复用向量缓存并原子发布，
+操作步骤和限制见[知识库文档](rag.md)。
 
-ManualRetriever可同时持有man与文档存储，查询向量共享，默认每库最多5条证据；
+异步检索器可同时查询手册与文档存储，查询向量共享，默认每库最多5条证据；
 保留man内部排序，不直接比较两库分数。新别名尚不存在时仅返回man；已存在库的故障须上报。
 工具名仍为search_linux_manual，sources保持source/chunk_id/text/score，source带页码或标题及行范围，
 来源字段沿用现有结构。文档仅作为证据，不能改变模式、工具权限或执行授权。
 
-## 白名单配置与管理
+## 命令规则配置与管理
 
-`src/executor/whitelist.c`集中维护11个已审查名称、配置加载、校验、变更计算及原子发布。
-分类仅描述level、environment、host_readonly_allowed、risks、programs与denial_reason，
-不再用requires_confirmation表示最终授权；普通命令是否询问由客户端会话权限决定。
-管理变更始终询问，与普通命令权限分开。
+C 层从用户的 `rules.yaml` 加载规则，对完整命令分析风险。
+策略结果包括 `level`、`environment`、`host_readonly_allowed`、`risks`、`programs` 和
+`denial_reason`。`force_confirmation` 表示须逐次确认，`direct_argv` 表示可直接在无网络容器
+中执行的静态调用。客户端在执行前复核配置版本，观察器在进入 Landlock 前加载并使用本地快照。
 
-客户端在普通命令确认前后重读白名单，配置非法或有效名单变化则不执行。
-只读观察器进入Landlock前加载自己的快照，之后的解析及执行共享该快照，
-不会在隔离后尝试重新读取用户配置；执行许可只包含当前启用的程序。
-Git等特殊分类分支也须通过启用状态检查，不能绕过移除。
-
-Python根据协商能力提供manage_whitelist，C任务桥保留私有状态并发出独立管理提案。
-客户端本地管理器核对请求、展示差异、读取TTY确认，再在锁内检查版本并原子替换配置。
-结果回填原始ToolMessage，不混作工作区命令观测；拒绝和失败终止管理，不通过Shell重试。
-本地直接指令和模型提案共用管理器，不添加模型判断确认策略或润色结果的额外调用。
-配置格式与使用方式见[命令策略](command-policy.md#宿主机观察白名单)，
-协商、提案及结果字段见[协议](protocol.md#白名单管理控制)。
+Python 根据协商能力提供 `manage_whitelist`。直接指令和自然语言提案均由客户端核对并从 TTY
+确认，随后在配置锁内比较快照并原子发布。结果回填原始 ToolMessage。
+配置格式见[命令策略](command-policy.md#宿主机观察白名单)，
+协商及结果格式见[协议](protocol.md#白名单管理控制)。

@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ragent-python"
-version = "0.2.0"
+version = "0.4.0"
 description = "RAGent 在线 Agent、Linux 手册检索与评测工具"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.10,<4",
+    "redis>=6,<8",
     "uvloop>=0.22,<0.23",
     "httpx2>=2.16,<3",
     "openai[aiohttp]>=3.45,<4",

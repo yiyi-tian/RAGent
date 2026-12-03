@@ -11,13 +11,12 @@ from pathlib import Path
 import resource
 import socket
 import sys
-import threading
 import time
 
 from aiohttp import web
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragent.__main__ import create_app
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from rag.services import configured_services
 from tools.benchmark_agent import memory, percentile
 from tools.compare_rag import write_json
@@ -30,15 +29,13 @@ class ControlledEmbedding:
         self.vector = vector
         self.delay = delay
         self.calls = 0
-        self.lock = threading.Lock()
 
-    def embed(self, texts):
-        if texts != [self.query]:
+    async def embed(self, query):
+        if query != self.query:
             raise ValueError("受控试验只允许冻结的查询")
-        with self.lock:
-            self.calls += 1
-        time.sleep(self.delay)
-        return [self.vector]
+        self.calls += 1
+        await asyncio.sleep(self.delay)
+        return self.vector
 
 
 class ControlledModel:
@@ -108,8 +105,7 @@ async def main_async(args):
     embedding, store = configured_services()
     fake_embedding = ControlledEmbedding(case["query"], vectors[0], args.embedding_delay)
     # 覆盖云端调用；Qdrant 的模型、地址身份仍使用当前配置校验。
-    embedding.embed = fake_embedding.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=fake_embedding.embed)
     model = ControlledModel(args.model_concurrency, args.model_delay)
     runner = web.AppRunner(
         create_app(retrieve, model, 120), access_log=None, handler_cancellation=True

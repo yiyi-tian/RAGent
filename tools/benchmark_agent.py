@@ -6,7 +6,6 @@ import asyncio
 import fcntl
 from collections import Counter
 import contextvars
-from functools import partial
 import json
 import math
 import os
@@ -23,7 +22,7 @@ from aiohttp import web
 from ragent.__main__ import create_app
 from ragent.errors import ModelError
 from ragent.model import DeepSeekModel
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from rag.services import configured_services
 
 from tools.performance_common import percentile
@@ -43,42 +42,18 @@ RETRIEVAL_QUERIES = (
 )
 
 
-def measured_retriever(embedding, store, budget, observe):
-    """只用于新建压测实例：替换计时方法，返回检索器和索引启动耗时。"""
+async def measured_retriever(embedding, store, budget, observe):
+    """使用在线异步传输测量检索，逐次消耗预算。"""
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0)
+
+    async def before_embedding():
+        await asyncio.to_thread(budget.take, "embedding")
+
+    retrieve.before_embedding = before_embedding
+    retrieve.observe = observe
     started = time.monotonic()
-    if store.retrieval_strategy == "context":
-        store.prepare_search()
-    startup_seconds = time.monotonic() - started
-
-    instrument_services(embedding, store, budget, observe)
-    retrieve = ManualRetriever(embedding, store, observe=observe)
-    return retrieve, startup_seconds
-
-
-def instrument_services(embedding, store, budget, observe):
-    def timed(stage, function, *args, **kwargs):
-        started = time.monotonic()
-        cpu_started = time.thread_time()
-        try:
-            return function(*args, **kwargs)
-        finally:
-            observe(stage, 0, time.monotonic() - started)
-            observe(stage + "_cpu", 0, time.thread_time() - cpu_started)
-
-    original_embed = embedding.embed
-
-    def embed(texts):
-        budget.take("embedding")
-        return timed("embedding", original_embed, texts)
-
-    embedding.embed = embed
-    store.ensure_collection = partial(timed, "qdrant_verify", store.ensure_collection)
-    store.search = partial(timed, "qdrant_query", store.search)
-    store.search_multigrain = partial(timed, "qdrant_query", store.search_multigrain)
-    if store.search_index is not None:
-        index = store.search_index
-        index.select = partial(timed, "fusion", index.select)
-        index.select_multigrain = partial(timed, "fusion", index.select_multigrain)
+    await retrieve.start()
+    return retrieve, time.monotonic() - started
 
 
 def stage_summary(events, request_ids):
@@ -246,7 +221,7 @@ async def measure(args):
     def observe(stage, wait, duration):
         events.append({"request": REQUEST.get(), "stage": stage, "wait_s": wait, "value": duration})
 
-    retrieve, startup_seconds = measured_retriever(embedding, store, budget, observe)
+    retrieve, startup_seconds = await measured_retriever(embedding, store, budget, observe)
     report["retrieval"] = {
         "collection": store.url.rsplit("/", 1)[-1],
         "strategy": store.retrieval_strategy,
@@ -619,7 +594,7 @@ async def measure(args):
                         64, 32, "rag", args.confirm_count, "io-confirm", args.confirm_count
                     )
                     if result["failed"] or result["budget_stops"]:
-                        raise RuntimeError("检索线程确认失败")
+                        raise RuntimeError("检索并发验证失败")
                     return
                 for mode in ("rag", "agent"):
                     result = await group(8, 8, mode, 1, "preflight", clients=1)
@@ -721,8 +696,8 @@ def main():
     parser.add_argument(
         "--configuration-scan", action="store_true", help="扫描当前检索的工作线程和模型并发"
     )
-    parser.add_argument("--io-confirm", action="store_true", help="小样本确认独立检索线程池")
-    parser.add_argument("--confirm-count", type=int, default=16, help="检索线程确认的请求数")
+    parser.add_argument("--io-confirm", action="store_true", help="使用小样本验证检索并发")
+    parser.add_argument("--confirm-count", type=int, default=16, help="检索并发验证的请求数")
     parser.add_argument("--confirm-chat", action="store_true", help="仅复测 4/4 与 8/8 CHAT 配置")
     parser.add_argument("--chat-only", action="store_true", help="只测 CHAT，不访问检索服务")
     parser.add_argument("--server", default="build/agent-server")

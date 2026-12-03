@@ -848,18 +848,29 @@ int client_whitelist_command(Client *client, const ClientOptions *options,
     const char *argument, size_t length)
 {
     if (length == 4 && memcmp(argument, "help", 4) == 0) {
-        puts("/whitelist：查看宿主机观察白名单\n"
-             "/whitelist add/remove 命令名...：加入或移除\n"
-             "/whitelist reset：恢复默认11项；/whitelist check：检查配置\n"
-             "也可输入 /whitelist 禁用git，或在AGENT/CMD对话中提出管理需求。\n"
-             "移除后命令转入容器；所有配置变更均需单独确认。");
+        puts("/rules 或 /rules list              查看全部类别\n"
+             "/rules list 类别                   仅查看一个类别\n"
+             "/rules add 类别 程序 [参数...]     添加规则\n"
+             "/rules remove 类别 程序 [参数...]  移除规则，参数须与原规则一致\n"
+             "/rules reset                       恢复默认规则\n"
+             "/rules 自然语言                    用自然语言提出管理请求\n"
+             "\n类别\n"
+             "safe_commands         内置只读校验通过后在宿主机执行；"
+             "自定义精确规则在无网络容器中执行。\n"
+             "conditional_commands  完整参数匹配且通过校验后，在无网络容器中执行。\n"
+             "dangerous_commands    每次执行都须确认，只填写程序名。\n"
+             "forbidden_commands    直接拦截，只填写程序名。\n"
+             "\n"
+             "示例：/rules add conditional_commands touch notes.txt\n"
+             "自定义放行规则省略参数时，仅匹配无参数调用。\n"
+             "参数中含空格时用引号括起来。修改规则始终需要本地确认。");
         return 0;
     }
     bool recognized;
     json_object *request = client_whitelist_parse(argument, length, &recognized);
     if (recognized) {
         if (request == NULL) {
-            puts("白名单指令参数非法，使用/whitelist help查看用法。");
+            puts("规则参数无效，输入 /rules help 查看用法。");
             return 0;
         }
         json_object *outcome = client_whitelist_manage(request, client->ui, NULL, NULL, true);
@@ -877,7 +888,7 @@ int client_whitelist_command(Client *client, const ClientOptions *options,
         return 0;
     }
     if (!client->local_policy || !client->whitelist_supported) {
-        puts("当前连接不支持自然语言白名单管理；可使用/whitelist add/remove/reset。");
+        puts("当前连接不支持自然语言管理。输入 /rules help 查看本地管理用法。");
         return 0;
     }
     char *query = strndup(argument, length);

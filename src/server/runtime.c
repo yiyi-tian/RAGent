@@ -35,6 +35,7 @@ typedef struct {
     uint64_t last_request_id;
     uint64_t expired_task_id;
     bool in_flight;
+    bool stream_open;
     bool close_after_response;
     int64_t received_ms;
     int64_t body_started_ms;
@@ -99,6 +100,7 @@ static void connection_destroy(Connection *connection)
 static void remove_connection(Server *server, size_t index)
 {
     connection_destroy(&server->connections[index]);
+    worker_pool_wake(server->workers);
     --server->connection_count;
 }
 
@@ -133,6 +135,50 @@ static int update_interest(Server *server, Connection *connection)
     return 0;
 }
 
+static int encode_stream(Connection *connection, OutputChunk *chunk, const Frame *frame)
+{
+    unsigned char *encoded = NULL;
+    size_t length = 0;
+    if (frame_encode(frame, &encoded, &length) != 0) {
+        return -1;
+    }
+    unsigned char *body = memmem(encoded, length, "\r\n\r\n", 4);
+    if (body == NULL) {
+        free(encoded);
+        return -1;
+    }
+    body += 4;
+    size_t body_length = length - (size_t)(body - encoded);
+    const char *header = connection->stream_open ? "" :
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n"
+        "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n";
+    const char *connection_header = connection->stream_open ? "" :
+        connection->close_after_response ? "Connection: close\r\n\r\n" :
+        "Connection: keep-alive\r\n\r\n";
+    char prefix[256];
+    int prefix_length = snprintf(prefix, sizeof(prefix), "%s%s%zx\r\n",
+                                 header, connection_header, body_length + 1);
+    bool more = frame->type == MESSAGE_TEXT_DELTA;
+    const char *suffix = more ? "\n\r\n" : "\n\r\n0\r\n\r\n";
+    size_t suffix_length = strlen(suffix);
+    if (prefix_length < 0 || (size_t)prefix_length >= sizeof(prefix)) {
+        free(encoded);
+        return -1;
+    }
+    chunk->length = (size_t)prefix_length + body_length + suffix_length;
+    chunk->data = malloc(chunk->length);
+    if (chunk->data == NULL) {
+        free(encoded);
+        return -1;
+    }
+    memcpy(chunk->data, prefix, (size_t)prefix_length);
+    memcpy(chunk->data + prefix_length, body, body_length);
+    memcpy(chunk->data + prefix_length + body_length, suffix, suffix_length);
+    free(encoded);
+    connection->stream_open = more;
+    return 0;
+}
+
 static int queue_frame(Server *server, Connection *connection, Frame *frame)
 {
     if ((frame->type == MESSAGE_PONG || frame->type == MESSAGE_SESSION_READY)
@@ -144,7 +190,12 @@ static int queue_frame(Server *server, Connection *connection, Frame *frame)
     if (chunk == NULL) {
         return -1;
     }
-    if (frame_encode(frame, &chunk->data, &chunk->length) != 0) {
+    if (connection->stream_open || frame->type == MESSAGE_TEXT_DELTA) {
+        if (encode_stream(connection, chunk, frame) != 0) {
+            free(chunk);
+            return -1;
+        }
+    } else if (frame_encode(frame, &chunk->data, &chunk->length) != 0) {
         Frame error = {0};
         int status = frame_make_error(frame->request_id, "INTERNAL_ERROR",
             "编码后的HTTP响应超过上限或编码失败", &error);
@@ -363,7 +414,7 @@ static int write_responses(Server *server, Connection *connection)
             connection->output_offset = 0;
         }
     }
-    if (connection->output_head == NULL) {
+    if (connection->output_head == NULL && !connection->stream_open) {
         if (connection->close_after_response) {
             errno = ECONNRESET;
             return -1;
@@ -515,7 +566,7 @@ static int server_init(Server *server, const ServerOptions *options)
     }
     server->workers = worker_pool_create(
         options->worker_threads, options->task_capacity, options->result_capacity,
-        options->agent_timeout_ms);
+        options->agent_timeout_ms, options->queue_timeout_ms);
     if (!server->workers) {
         return -1;
     }
@@ -552,6 +603,29 @@ static void server_destroy(Server *server)
     }
 }
 
+static void deliver_completion(Server *server, WorkItem *item)
+{
+    size_t index = find_connection(server, item->connection_id);
+    if (index == server->options.max_connections) {
+        fprintf(stderr,
+                "[INFO] conn=%" PRIu64 " req=%" PRIu64 " stage=discard reason=disconnect\n",
+                item->connection_id,
+                item->frame.request_id);
+    } else {
+        Connection *connection = &server->connections[index];
+        if ((item->frame.type != MESSAGE_TEXT_DELTA && agent_http_tasks_enabled() &&
+             task_bridge_output(&connection->task, &item->frame) != 0) ||
+            item->frame.body == NULL || queue_frame(server, connection, &item->frame) != 0 ||
+            update_interest(server, connection) != 0) {
+            fprintf(stderr,
+                    "[INFO] conn=%" PRIu64 " stage=close reason=发送缓冲达到上限或响应失败\n",
+                    item->connection_id);
+            remove_connection(server, index);
+        }
+    }
+    frame_destroy(&item->frame);
+}
+
 static int process_completions(Server *server)
 {
     uint64_t count;
@@ -568,25 +642,7 @@ static int process_completions(Server *server)
         if (!worker_pool_take(server->workers, &item)) {
             break;
         }
-        size_t index = find_connection(server, item.connection_id);
-        if (index == server->options.max_connections) {
-            fprintf(stderr,
-                    "[INFO] conn=%" PRIu64 " req=%" PRIu64 " stage=discard reason=disconnect\n",
-                    item.connection_id,
-                    item.frame.request_id);
-        } else {
-            Connection *connection = &server->connections[index];
-            if ((agent_http_tasks_enabled() &&
-                 task_bridge_output(&connection->task, &item.frame) != 0) ||
-                item.frame.body == NULL || queue_frame(server, connection, &item.frame) != 0 ||
-                update_interest(server, connection) != 0) {
-                fprintf(stderr,
-                        "[INFO] conn=%" PRIu64 " stage=close reason=发送缓冲达到上限或响应失败\n",
-                        item.connection_id);
-                remove_connection(server, index);
-            }
-        }
-        frame_destroy(&item.frame);
+        deliver_completion(server, &item);
     }
     if (worker_pool_has_results(server->workers)) {
         uint64_t one = 1;
@@ -634,6 +690,20 @@ static int server_run(Server *server)
             }
         }
         int wait_ms = 1000;
+        for (unsigned index = 0; index < 64; ++index) {
+            WorkItem item;
+            int expired = worker_pool_expire(server->workers, &item, &wait_ms);
+            if (expired < 0) {
+                return -1;
+            }
+            if (expired == 0) {
+                break;
+            }
+            deliver_completion(server, &item);
+            if (index == 63) {
+                wait_ms = 0;
+            }
+        }
         const int event_count = epoll_wait(server->epoll_fd, events, 64, wait_ms);
         if (event_count < 0) {
             if (errno == EINTR) {

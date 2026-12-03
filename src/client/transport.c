@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "client/transport.h"
+#include "client/terminal.h"
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -99,6 +100,7 @@ int client_transport_open(ClientTransport *transport, const ClientOptions *optio
     transport->timeout_ms = options->timeout_ms;
     transport->next_request_id = 1;
     frame_decoder_init(&transport->decoder);
+    transport->decoder.allow_stream = true;
     if (transport->socket_fd < 0) {
         return -1;
     }
@@ -161,6 +163,7 @@ int client_transport_send_json(ClientTransport *transport, MessageType type,
     const char *text = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
     Frame frame = {
         .type = type,
+        .stream = type == MESSAGE_COMMAND_RESULT,
         .request_id = id,
         .body = (unsigned char *)text,
         .body_length = strlen(text),
@@ -239,6 +242,7 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
     const char *json = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
     Frame request = {
         .type = type,
+        .stream = type >= MESSAGE_CHAT_REQUEST && type <= MESSAGE_AGENT_REQUEST,
         .request_id = transport->next_request_id++,
         .body = (unsigned char *)json,
         .body_length = strlen(json),
@@ -279,6 +283,7 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
     }
     unsigned proposal_rounds = 0;
     unsigned char buffer[16384];
+    bool displayed = false;
     while (true) {
         Frame response = {0};
         const char *decode_error = NULL;
@@ -295,6 +300,27 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
             fprintf(
                 stderr, "服务端HTTP响应非法: %s\n", decode_error == NULL ? "未知错误" : decode_error);
             return -1;
+        }
+        if (decoded > 0 && response.type == MESSAGE_TEXT_DELTA) {
+            json_object *body = json_parse_object(response.body, response.body_length);
+            json_object *delta = json_object_object_get(body, "delta");
+            bool valid = request.stream && response.request_id == request.request_id &&
+                json_object_is_type(delta, json_type_string);
+            if (valid) {
+                transport->progress(transport->progress_context, NULL);
+                valid = terminal_write(stdout, (const unsigned char *)json_object_get_string(delta),
+                                       (size_t)json_object_get_string_len(delta)) == 0 &&
+                    fflush(stdout) == 0;
+            }
+            json_object_put(body);
+            frame_destroy(&response);
+            if (!valid) {
+                fputs("流式回答中断：收到非法正文增量。\n", stderr);
+                return -1;
+            }
+            displayed = true;
+            request_started_ms = -1;
+            continue;
         }
         if (decoded > 0) {
             if (response.request_id != request.request_id ||
@@ -315,10 +341,20 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
                 transport->progress(transport->progress_context, "等待服务响应");
                 continue;
             }
+            response.stream = displayed;
+            if (displayed && response.type == MESSAGE_ERROR) {
+                fputc('\n', stdout);
+                fflush(stdout);
+                fputs("流式回答中断。\n", stderr);
+            }
             *reply = response;
             return 0;
         }
         if (wait_socket(transport, POLLIN, deadline, request_started_ms) != 0) {
+            if (displayed) {
+                fputc('\n', stdout);
+                fputs("流式回答中断。\n", stderr);
+            }
             return -1;
         }
         const ssize_t received = recv(transport->socket_fd, buffer, sizeof(buffer), 0);
@@ -330,6 +366,9 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
         }
         if (received == 0) {
             transport->progress(transport->progress_context, NULL);
+            if (displayed) {
+                fputc('\n', stdout);
+            }
             fprintf(stderr, "服务端关闭连接或响应不完整\n");
             return -1;
         }

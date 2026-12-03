@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "executor/whitelist.h"
+#include "executor/rules.h"
 #include "protocol/protocol.h"
 
 #include <assert.h>
@@ -13,11 +13,20 @@
 
 static void write_config(int directory, const char *text)
 {
-    int fd = openat(directory, "observer-whitelist", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = openat(directory, "rules.yaml", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     assert(fd >= 0);
     size_t length = strlen(text);
     assert(write(fd, text, length) == (ssize_t)length);
     assert(close(fd) == 0);
+}
+
+static int save_mask(int directory, const ObserverWhitelist *state, unsigned enabled,
+    bool reset, char *error, size_t capacity)
+{
+    json_object *rules = rules_defaults(enabled);
+    int status = rules_save_at(directory, state, rules, reset, error, capacity);
+    json_object_put(rules);
+    return status;
 }
 
 int main(void)
@@ -28,34 +37,36 @@ int main(void)
     assert(directory >= 0);
     ObserverWhitelist state;
     char error[256];
-    assert(observer_whitelist_load_at(directory, &state) == 0);
+    assert(rules_load_at(directory, &state) == 0);
     assert(state.missing && state.enabled == OBSERVER_DEFAULT_MASK);
-    assert(observer_whitelist_save_at(directory, &state, 0, false, error, sizeof(error)) == 0);
-    assert(observer_whitelist_load_at(directory, &state) == 0);
+    assert(save_mask(directory, &state, 0, false, error, sizeof(error)) == 0);
+    assert(rules_load_at(directory, &state) == 0);
     assert(!state.missing && state.enabled == 0);
-    write_config(directory, "# 观察命令\n ls \nls\n git\r\n");
-    assert(observer_whitelist_load_at(directory, &state) == 0);
+    write_config(directory, "# 观察命令\nsafe_commands: [ls, ls, git]\n");
+    assert(rules_load_at(directory, &state) == 0);
     unsigned expected = (1U << observer_name_index("ls")) | (1U << observer_name_index("git"));
     assert(state.enabled == expected);
     ObserverWhitelist before = state;
-    write_config(directory, "pwd\n");
-    assert(observer_whitelist_save_at(directory, &before, 0, false, error, sizeof(error)) < 0);
-    assert(observer_whitelist_load_at(directory, &state) == 0 && state.enabled != 0);
+    write_config(directory, "safe_commands: [pwd]\n");
+    assert(save_mask(directory, &before, 0, false, error, sizeof(error)) < 0);
+    assert(rules_load_at(directory, &state) == 0 && state.enabled != 0);
     const char *bad[] = {
-        "python3\n",
-        "/usr/bin/ls\n",
-        "ls -a\n",
+        "unknown: [pwd]\n",
+        "safe_commands: [ls]\nsafe_commands: [pwd]\n",
+        "safe_commands: &a [ls]\nconditional_commands: *a\n",
+        "safe_commands: [/usr/bin/ls]\n",
+        "safe_commands: [ls -a]\n",
         "ls; echo bad\n",
         "*\n",
     };
     for (unsigned index = 0; index < sizeof(bad) / sizeof(bad[0]); ++index) {
         write_config(directory, bad[index]);
-        assert(observer_whitelist_load_at(directory, &state) < 0 && !state.valid);
-        assert(observer_whitelist_save_at(directory, &state, 1, false, error, sizeof(error)) < 0);
+        assert(rules_load_at(directory, &state) < 0 && !state.valid);
+        assert(save_mask(directory, &state, 1, false, error, sizeof(error)) < 0);
     }
-    assert(observer_whitelist_save_at(directory, &state, OBSERVER_DEFAULT_MASK, true,
+    assert(save_mask(directory, &state, OBSERVER_DEFAULT_MASK, true,
         error, sizeof(error)) == 0);
-    assert(observer_whitelist_load_at(directory, &state) == 0);
+    assert(rules_load_at(directory, &state) == 0);
     const char *requests[] = {
         "{\"action\":\"update\",\"add\":[\"python3\"]}",
         "{\"action\":\"update\",\"add\":[\"ls\"],\"remove\":[\"ls\"]}",
@@ -76,27 +87,27 @@ int main(void)
     memset(oversized, 'x', sizeof(oversized) - 1);
     oversized[sizeof(oversized) - 1] = '\0';
     write_config(directory, oversized);
-    assert(observer_whitelist_load_at(directory, &state) < 0);
-    assert(observer_whitelist_save_at(directory, &state, OBSERVER_DEFAULT_MASK, true,
+    assert(rules_load_at(directory, &state) < 0);
+    assert(save_mask(directory, &state, OBSERVER_DEFAULT_MASK, true,
         error, sizeof(error)) == 0);
-    assert(observer_whitelist_load_at(directory, &state) == 0);
+    assert(rules_load_at(directory, &state) == 0);
     assert(state.enabled == OBSERVER_DEFAULT_MASK);
-    assert(fchmodat(directory, "observer-whitelist", 0666, 0) == 0);
-    assert(observer_whitelist_load_at(directory, &state) < 0);
-    assert(observer_whitelist_save_at(directory, &state, 1, true, error, sizeof(error)) < 0);
-    assert(unlinkat(directory, "observer-whitelist", 0) == 0);
-    assert(symlinkat("/etc/passwd", directory, "observer-whitelist") == 0);
-    assert(observer_whitelist_load_at(directory, &state) < 0);
-    assert(observer_whitelist_save_at(directory, &state, 1, true, error, sizeof(error)) < 0);
-    assert(unlinkat(directory, "observer-whitelist", 0) == 0);
-    write_config(directory, "ls\n");
-    assert(observer_whitelist_load_at(directory, &state) == 0);
-    int lock = openat(directory, "observer-whitelist.lock", O_RDWR | O_CLOEXEC);
+    assert(fchmodat(directory, "rules.yaml", 0666, 0) == 0);
+    assert(rules_load_at(directory, &state) < 0);
+    assert(save_mask(directory, &state, 1, true, error, sizeof(error)) < 0);
+    assert(unlinkat(directory, "rules.yaml", 0) == 0);
+    assert(symlinkat("/etc/passwd", directory, "rules.yaml") == 0);
+    assert(rules_load_at(directory, &state) < 0);
+    assert(save_mask(directory, &state, 1, true, error, sizeof(error)) < 0);
+    assert(unlinkat(directory, "rules.yaml", 0) == 0);
+    write_config(directory, "safe_commands: [ls]\n");
+    assert(rules_load_at(directory, &state) == 0);
+    int lock = openat(directory, "rules.yaml.lock", O_RDWR | O_CLOEXEC);
     assert(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0);
-    assert(observer_whitelist_save_at(directory, &state, 0, false, error, sizeof(error)) < 0);
+    assert(save_mask(directory, &state, 0, false, error, sizeof(error)) < 0);
     close(lock);
-    assert(unlinkat(directory, "observer-whitelist", 0) == 0);
-    assert(unlinkat(directory, "observer-whitelist.lock", 0) == 0);
+    assert(unlinkat(directory, "rules.yaml", 0) == 0);
+    assert(unlinkat(directory, "rules.yaml.lock", 0) == 0);
     close(directory);
     assert(rmdir(temporary) == 0);
     return 0;

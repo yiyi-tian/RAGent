@@ -11,13 +11,7 @@ import os
 
 from aiohttp import web
 import uvloop
-from rag.services import ServiceError
-from .agent import MockModel, RetrievalError, answer
-from .errors import ModelError
-from .model import DeepSeekModel
 from .limits import model_call_limit
-from .telemetry import TrackedModel, model_metadata, telemetry_middleware
-from .retrieval import create_retriever
 
 
 def create_app(
@@ -26,6 +20,14 @@ def create_app(
     timeout=10,
     client_commands=False,
 ):
+    from rag.services import ServiceError
+    from .agent import MockModel, RetrievalError, answer
+    from .errors import ModelError
+    from .retrieval import AsyncManualRetriever
+    from .streaming import stream_response
+    from .tasks import install_task_route
+    from .telemetry import TrackedModel, model_metadata, telemetry_middleware
+
     model_call_limit()
     tracked_model = TrackedModel(model if model is not None else MockModel())
 
@@ -88,7 +90,10 @@ def create_app(
         return web.json_response(result, dumps=partial(json.dumps, ensure_ascii=False))
 
     async def health(request):
-        return web.json_response({"alive": True, "model_info": model_metadata(model)})
+        body = {"alive": True, "model_info": model_metadata(model)}
+        if isinstance(retriever, AsyncManualRetriever) and retriever.documents is not None:
+            body["documents_identity"] = retriever.documents.identity()
+        return web.json_response(body)
 
     async def ready(request):
         commands = "client" if client_commands else "mock"
@@ -113,12 +118,19 @@ def create_app(
                     status["retrieval"] = "unavailable"
         return web.json_response(status, status=200 if status["ready"] else 503)
 
-    app = web.Application(client_max_size=1024 * 1024, middlewares=[telemetry_middleware(model)])
+    middlewares = [telemetry_middleware(model)]
+    if getattr(model, "supports_answer_stream", False):
+        middlewares.insert(0, stream_response)
+    app = web.Application(client_max_size=1024 * 1024, middlewares=middlewares)
+    if isinstance(retriever, AsyncManualRetriever):
+
+        async def start_retrieval(application):
+            await retriever.start()
+
+        app.on_startup.append(start_retrieval)
     app.router.add_get("/health", health)
     app.router.add_get("/ready", ready)
     app.router.add_post("/agent", handle)
-    from .tasks import install_task_route
-
     install_task_route(app, tracked_model, retriever, timeout)
     return app
 
@@ -154,6 +166,10 @@ def main():
         }
         supervise(args.host, args.port, options)
         return
+
+    from .model import DeepSeekModel
+    from .retrieval import create_retriever
+
     retriever = create_retriever() if args.retrieval == "qdrant" else None
     try:
         model = DeepSeekModel() if args.model == "deepseek" else None

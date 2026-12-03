@@ -142,6 +142,12 @@ static int load_config(const char *path, ServerOptions *options, char *error, si
                 json_object_put(root);
                 return -1;
             }
+        } else if (strcmp(key, "queue_timeout_ms") == 0) {
+            if (parse_config_number(value, key, 0, 600000, &options->queue_timeout_ms,
+                                    error, error_size) != 0) {
+                json_object_put(root);
+                return -1;
+            }
         } else if (strcmp(key, "worker_threads") == 0 || strcmp(key, "task_capacity") == 0 ||
                    strcmp(key, "result_capacity") == 0) {
             unsigned *target;
@@ -219,6 +225,11 @@ int server_parse_options(int argc, char **argv, ServerOptions *options,
                 goto invalid_number;
             }
             options->max_pending_bytes = parsed;
+        } else if (strcmp(argument, "--queue-timeout-ms") == 0) {
+            if (parse_unsigned(value, 0, 600000, &parsed) != 0) {
+                goto invalid_number;
+            }
+            options->queue_timeout_ms = parsed;
         } else if (strcmp(argument, "--worker-threads") == 0 ||
                    strcmp(argument, "--task-capacity") == 0 ||
                    strcmp(argument, "--result-capacity") == 0) {

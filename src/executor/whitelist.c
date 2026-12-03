@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "executor/whitelist.h"
+#include "executor/rules.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +28,7 @@ static const char *const catalog[] = {
 };
 static ObserverWhitelist current;
 static bool loaded;
+static json_object *configured_rules;
 
 const char *const *observer_catalog(void)
 {
@@ -72,16 +73,17 @@ static bool same_version(const ObserverWhitelist *left, const ObserverWhitelist 
         && strcmp(left->error, right->error) == 0;
 }
 
-int observer_whitelist_load_at(int directory, ObserverWhitelist *state)
+static int load_file(int directory, ObserverWhitelist *state, json_object **rules)
 {
     memset(state, 0, sizeof(*state));
-    int fd = openat(directory, "observer-whitelist",
+    int fd = openat(directory, "rules.yaml",
         O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) {
             state->valid = true;
             state->missing = true;
             state->enabled = OBSERVER_DEFAULT_MASK;
+            *rules = rules_defaults(state->enabled);
             return 0;
         }
         return invalid(state, "无法读取白名单，文件须为当前用户持有的普通文件，不能为符号链接");
@@ -116,38 +118,31 @@ int observer_whitelist_load_at(int directory, ObserverWhitelist *state)
         return invalid(state, "白名单超过8 KiB或包含NUL字符");
     }
     data[used] = '\0';
-    char *start = data;
-    while (*start != '\0') {
-        char *end = strchr(start, '\n');
-        char *next = end == NULL ? start + strlen(start) : end + 1;
-        if (end != NULL) {
-            *end = '\0';
-        }
-        while (*start == ' ' || *start == '\t') {
-            ++start;
-        }
-        size_t length = strlen(start);
-        while (length > 0 && strchr(" \t\r", start[length - 1]) != NULL) {
-            start[--length] = '\0';
-        }
-        if (*start != '\0' && *start != '#') {
-            int index = observer_name_index(start);
-            if (index < 0) {
-                return invalid(state,
-                    "白名单含未知名称、参数或路径；请检查配置或使用/whitelist reset");
-            }
-            state->enabled |= 1U << index;
-        }
-        start = next;
+    *rules = rules_parse(data, used, state->error, sizeof(state->error));
+    if (*rules == NULL) {
+        return -1;
+    }
+    if (!rules_validate(*rules, &state->enabled)) {
+        json_object_put(*rules);
+        *rules = NULL;
+        return invalid(state, "rules.yaml 含非法字段、规则或冲突");
     }
     state->valid = true;
     return 0;
 }
 
+int rules_load_at(int directory, ObserverWhitelist *state)
+{
+    json_object *rules = NULL;
+    int status = load_file(directory, state, &rules);
+    json_object_put(rules);
+    return status;
+}
+
 int observer_whitelist_path(char *path, size_t capacity)
 {
     struct passwd *account = getpwuid(getuid());
-    if (account == NULL || snprintf(path, capacity, "%s/.config/ragent/observer-whitelist",
+    if (account == NULL || snprintf(path, capacity, "%s/.config/ragent/rules.yaml",
             account->pw_dir) >= (int)capacity) {
         errno = ENAMETOOLONG;
         return -1;
@@ -191,6 +186,8 @@ static int config_directory(bool create)
 
 void observer_whitelist_reload(void)
 {
+    json_object_put(configured_rules);
+    configured_rules = NULL;
     int directory = config_directory(false);
     if (directory < 0) {
         memset(&current, 0, sizeof(current));
@@ -198,11 +195,12 @@ void observer_whitelist_reload(void)
             current.valid = true;
             current.missing = true;
             current.enabled = OBSERVER_DEFAULT_MASK;
+            configured_rules = rules_defaults(current.enabled);
         } else {
             invalid(&current, "白名单配置目录不可访问、归属错误或允许其他用户写入");
         }
     } else {
-        observer_whitelist_load_at(directory, &current);
+        load_file(directory, &current, &configured_rules);
         close(directory);
     }
     loaded = true;
@@ -214,6 +212,12 @@ const ObserverWhitelist *observer_whitelist_current(void)
         observer_whitelist_reload();
     }
     return &current;
+}
+
+const json_object *rules_current(void)
+{
+    observer_whitelist_current();
+    return configured_rules;
 }
 
 const char *const *observer_enabled_names(void)
@@ -230,27 +234,70 @@ const char *const *observer_enabled_names(void)
     return names;
 }
 
-int observer_whitelist_save_at(int directory, const ObserverWhitelist *expected,
-    unsigned enabled, bool reset, char *error, size_t capacity)
+static int write_rules(int fd, json_object *rules)
 {
+    char *text = NULL;
+    size_t length = 0;
+    FILE *stream = open_memstream(&text, &length);
+    if (stream == NULL) {
+        return -1;
+    }
+    for (unsigned group = 0; group < RULE_GROUPS; ++group) {
+        json_object *entries = json_object_object_get(rules, rule_groups[group]);
+        size_t count = entries ? json_object_array_length(entries) : 0;
+        fprintf(stream, "%s:%s\n", rule_groups[group], count == 0 ? " []" : "");
+        for (size_t i = 0; i < count; ++i) {
+            json_object *entry = json_object_array_get_idx(entries, i);
+            fprintf(stream, "  - %s\n", json_object_to_json_string_ext(entry,
+                JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
+        }
+    }
+    int status = fclose(stream);
+    if (status == 0 && length > 8192) {
+        status = -1;
+    }
+    for (size_t offset = 0; status == 0 && offset < length;) {
+        ssize_t count = write(fd, text + offset, length - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            status = -1;
+        } else {
+            offset += (size_t)count;
+        }
+    }
+    free(text);
+    return status;
+}
+
+int rules_save_at(int directory, const ObserverWhitelist *expected, json_object *rules,
+    bool reset, char *error, size_t capacity)
+{
+    unsigned enabled;
+    if (!rules_validate(rules, &enabled)) {
+        snprintf(error, capacity, "规则非法或与危险、禁止规则冲突");
+        return -1;
+    }
     int status = -1;
     int fd = -1;
     char temporary[80] = "";
     struct stat lock_info;
-    int lock = openat(directory, "observer-whitelist.lock",
+    int lock = openat(directory, "rules.yaml.lock",
         O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock < 0 || !owned_file(lock, &lock_info) || flock(lock, LOCK_EX | LOCK_NB) != 0) {
         snprintf(error, capacity, "白名单被其他进程修改，或锁文件不安全；未写入");
         goto cleanup;
     }
     ObserverWhitelist latest;
-    observer_whitelist_load_at(directory, &latest);
+    rules_load_at(directory, &latest);
+    const char *filename = "rules.yaml";
     if (!same_version(&latest, expected)) {
         snprintf(error, capacity, "白名单在确认期间已变化，请重新提出修改；未覆盖其他客户端配置");
         goto cleanup;
     }
     /* reset只修复普通文件中的内容错误，不替换符号链接、不安全权限或特殊文件。 */
-    int existing = openat(directory, "observer-whitelist",
+    int existing = openat(directory, filename,
         O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (existing >= 0) {
         struct stat info;
@@ -273,28 +320,17 @@ int observer_whitelist_save_at(int directory, const ObserverWhitelist *expected,
         snprintf(error, capacity, "生成临时文件名失败");
         goto cleanup;
     }
-    snprintf(temporary, sizeof(temporary), ".observer-whitelist-%ld-%lx", (long)getpid(), nonce);
+    snprintf(temporary, sizeof(temporary), ".rules-%ld-%lx", (long)getpid(), nonce);
     fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         snprintf(error, capacity, "创建白名单临时文件失败：%s", strerror(errno));
         goto cleanup;
     }
-    for (unsigned index = 0; index < OBSERVER_COUNT; ++index) {
-        if ((enabled & (1U << index)) == 0) {
-            continue;
-        }
-        char line[32];
-        int length = snprintf(line, sizeof(line), "%s\n", catalog[index]);
-        ssize_t count;
-        do {
-            count = write(fd, line, (size_t)length);
-        } while (count < 0 && errno == EINTR);
-        if (count != length) {
-            snprintf(error, capacity, "写入白名单失败");
-            goto cleanup;
-        }
+    if (write_rules(fd, rules) != 0) {
+        snprintf(error, capacity, "rules.yaml 超过 8 KiB 或写入失败");
+        goto cleanup;
     }
-    if (fsync(fd) != 0 || renameat(directory, temporary, directory, "observer-whitelist") != 0) {
+    if (fsync(fd) != 0 || renameat(directory, temporary, directory, filename) != 0) {
         snprintf(error, capacity, "发布白名单失败：%s", strerror(errno));
         goto cleanup;
     }
@@ -318,17 +354,48 @@ cleanup:
     return status;
 }
 
-int observer_whitelist_save(const ObserverWhitelist *expected, unsigned enabled,
-    bool reset, char *error, size_t capacity)
+int rules_save(const ObserverWhitelist *expected, json_object *rules, bool reset,
+               char *error, size_t capacity)
 {
     int directory = config_directory(true);
     if (directory < 0) {
-        snprintf(error, capacity, "白名单目录不可安全访问：%s", strerror(errno));
+        snprintf(error, capacity, "配置目录不可安全访问：%s", strerror(errno));
         return -1;
     }
-    int status = observer_whitelist_save_at(directory, expected, enabled, reset, error, capacity);
+    int status = rules_save_at(directory, expected, rules, reset, error, capacity);
     close(directory);
     observer_whitelist_reload();
+    return status;
+}
+
+int observer_whitelist_save(const ObserverWhitelist *expected, unsigned enabled,
+    bool reset, char *error, size_t capacity)
+{
+    json_object *rules = NULL;
+    if (reset || rules_current() == NULL) {
+        rules = rules_defaults(enabled);
+    } else {
+        if (json_object_deep_copy((json_object *)rules_current(), &rules, NULL) != 0) {
+            return -1;
+        }
+        json_object *safe = json_object_object_get(rules, rule_groups[RULE_SAFE]);
+        json_object *updated = json_object_new_array();
+        for (size_t i = 0; safe && i < json_object_array_length(safe); ++i) {
+            json_object *entry = json_object_array_get_idx(safe, i);
+            if (!json_object_is_type(entry, json_type_string) ||
+                observer_name_index(json_object_get_string(entry)) < 0) {
+                json_object_array_add(updated, json_object_get(entry));
+            }
+        }
+        for (unsigned i = 0; i < OBSERVER_COUNT; ++i) {
+            if (enabled & (1U << i)) {
+                json_object_array_add(updated, json_object_new_string(catalog[i]));
+            }
+        }
+        json_object_object_add(rules, rule_groups[RULE_SAFE], updated);
+    }
+    int status = rules_save(expected, rules, reset, error, capacity);
+    json_object_put(rules);
     return status;
 }
 
@@ -342,6 +409,9 @@ json_object *observer_whitelist_describe(const ObserverWhitelist *state)
         if (state->valid && (state->enabled & (1U << index)) != 0) {
             json_object_array_add(enabled, json_object_new_string(catalog[index]));
         }
+    }
+    if (rules_current() != NULL) {
+        json_object_object_add(body, "rules", json_object_get(configured_rules));
     }
     json_object_object_add(body, "catalog", available);
     json_object_object_add(body, "enabled", enabled);
@@ -415,7 +485,10 @@ int observer_whitelist_prepare(json_object *request, const ObserverWhitelist *st
             int index = name == NULL ? -1 : observer_name_index(name);
             if (!json_object_is_type(value, json_type_string) || index < 0
                 || strlen(name) != (size_t)json_object_get_string_len(value)) {
-                snprintf(error, capacity, "只支持现有11个观察命令；不接受未知程序、路径或参数");
+                snprintf(error, capacity,
+                    "未指定类别时仅能增删内置观察命令。其他程序请指定规则类别，"
+                    "例如：/rules add conditional_commands touch notes.txt。"
+                    "输入 /rules help 查看类别和完整用法。");
                 return -1;
             }
             if (list == 0 && (state->enabled & (1U << index)) == 0) {

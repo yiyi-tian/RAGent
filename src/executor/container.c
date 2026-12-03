@@ -364,6 +364,7 @@ int container_command(const char *command,
     json_object *policy = command_policy(command);
     bool valid = json_object_get_int(json_object_object_get(policy, "level")) >= 2
         && json_object_object_get(policy, "denial_reason") == NULL;
+    bool offline = json_object_object_get(policy, "direct_argv") != NULL;
     json_object_put(policy);
     if (!valid) {
         return failed(result, "该入口仅接受通过策略分析且已获本地批准的容器命令");
@@ -458,7 +459,7 @@ int container_command(const char *command,
         "--label",
         "org.ragent.command=true",
         "--network",
-        "bridge",
+        offline ? "none" : "bridge",
         "--read-only",
         "--user",
         "0:0",
@@ -490,7 +491,7 @@ int container_command(const char *command,
         }
     }
     free(source);
-    if (status == 0) {
+    if (status == 0 && !offline) {
         status = append_proxy_environment(&create);
     }
     if (status == 0) {
@@ -605,10 +606,25 @@ int container_command(const char *command,
     outcome->invoked = true;
     char endpoint[512];
     snprintf(endpoint, sizeof(endpoint), "unix://%s", socket);
-    char *argv[32] = { "docker", "--host", endpoint };
+    char *argv[48] = { "docker", "--host", endpoint };
     size_t argument_count = 3;
-    for (size_t index = 0; execute[index] != NULL; ++index) {
+    policy = offline ? command_policy(command) : NULL;
+    json_object *direct = json_object_object_get(policy, "direct_argv");
+    if (offline && direct == NULL) {
+        json_object_put(policy);
+        outcome->invoked = false;
+        failed(result, "免确认规则已失效，未执行");
+        status = -1;
+        goto cleanup;
+    }
+    for (size_t index = 0; execute[index] != NULL && (!offline || index < 4); ++index) {
         argv[argument_count++] = execute[index];
+    }
+    if (offline) {
+        for (size_t index = 0; index < json_object_array_length(direct); ++index) {
+            argv[argument_count++] = (char *)json_object_get_string(
+                json_object_array_get_idx(direct, index));
+        }
     }
     status = command_capture_monitored("/usr/bin/docker",
         argv,
@@ -621,6 +637,7 @@ int container_command(const char *command,
         context,
         cancelled,
         result);
+    json_object_put(policy);
 cleanup: {
     volatile sig_atomic_t cleanup_cancelled = 0;
     CleanupProgress progress = {

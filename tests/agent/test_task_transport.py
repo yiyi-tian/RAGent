@@ -468,7 +468,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("需要交互确认", output.decode() + errors.decode())
         self.assertIn("当前执行权限：自动执行（本次会话有效）", output.decode())
         self.assertIn("当前执行权限：逐项确认（本次会话有效）", output.decode())
-        self.assertIn("此命令不接受参数", output.decode())
+        self.assertIn("权限参数无效，输入 /permissions help 查看用法", output.decode())
         self.assertNotIn(b"\033[", errors)
         return model
 
@@ -829,7 +829,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("命令 18（任务 18）", text)
         self.assertIn("output-1\n", text)
         self.assertIn("output-18\n", text)
-        self.assertEqual(text.count("用法：/details"), 5)
+        self.assertEqual(text.count("详情参数无效，输入 /details help 查看用法"), 5)
         self.assertIn("记录不存在", text)
         self.assertIn("页码不存在", text)
         model = self.model.history_model

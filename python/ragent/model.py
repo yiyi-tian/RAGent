@@ -9,7 +9,7 @@ from inspect import iscoroutinefunction
 from contextvars import ContextVar
 from typing import Protocol
 
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from openai import DefaultAioHttpClient, DefaultHttpxClient
@@ -22,6 +22,7 @@ from .agent import TOOLS
 from .errors import ModelError
 from .prompts import current_time_message
 from .native_web import NATIVE_WEB_TOOLS
+from .streaming import EMIT_MODEL_TEXT
 from .telemetry import context_window_tokens
 from rag.runtime import remaining_timeout
 
@@ -72,6 +73,8 @@ class Model(Protocol):
 
 
 class DeepSeekModel:
+    supports_answer_stream = True
+
     def __init__(self, concurrency=None, before_call=None, observe=None):
         key = os.environ.get("RAGENT_API_KEY", "")
         model = os.environ.get("RAGENT_MODEL", "")
@@ -101,7 +104,7 @@ class DeepSeekModel:
             timing = HTTP_TIMING.get()
             if timing is not None:
                 timing["headers"] = time.monotonic()
-                if self.observe is not None:
+                if self.observe is not None and EMIT_MODEL_TEXT.get() is None:
                     # SDK本就会完整缓冲非流式响应；测量时在这里区分传输与后续解析。
                     await response.aread()
                     timing["body"] = time.monotonic()
@@ -113,7 +116,6 @@ class DeepSeekModel:
             timeout=timeout,
             max_completion_tokens=tokens,
             max_retries=0,
-            streaming=False,
             extra_body={"thinking": {"type": "disabled"}},
             # 使用SDK官方aiohttp传输，减少大量并发连接检查对事件循环的占用。
             http_async_client=DefaultAioHttpClient(
@@ -186,9 +188,21 @@ class DeepSeekModel:
                             options["extra_body"] = {
                                 "thinking": {"type": "enabled" if functions else "disabled"}
                             }
-                        response = await runnable.ainvoke(
-                            [*context, current_time_message()], **options
-                        )
+                        invocation = [*context, current_time_message()]
+                        sink = EMIT_MODEL_TEXT.get()
+                        if sink is None:
+                            response = await runnable.ainvoke(invocation, **options)
+                        else:
+                            merged: AIMessageChunk | None = None
+                            async for chunk in client.astream(invocation, stream_usage=True):
+                                if not isinstance(chunk, AIMessageChunk):
+                                    raise ValueError("模型增量类型非法")
+                                merged = chunk if merged is None else merged + chunk
+                                if isinstance(chunk.content, str) and chunk.content:
+                                    await sink(chunk.content)
+                            if merged is None:
+                                raise ValueError("模型未返回增量")
+                            response = merged
                 finally:
                     HTTP_TIMING.reset(timing_token)
                     self.active -= 1

@@ -21,7 +21,7 @@ from typing import cast
 from aiohttp import web
 from ragent.errors import ModelError
 from ragent.workers import WorkerGroup
-from tools.benchmark_agent import Budget, REQUEST, RETRIEVAL_QUERIES, instrument_services
+from tools.benchmark_agent import Budget, REQUEST, RETRIEVAL_QUERIES
 from tools.benchmark_agent import memory, stage_summary
 from tools.performance_common import percentile
 
@@ -131,7 +131,10 @@ class WorkerHooks:
                 )
             )
 
-        instrument_services(retriever.embedding, retriever.store, budget, observe)
+        async def before_embedding():
+            await asyncio.to_thread(budget.take, "embedding")
+
+        retriever.before_embedding = before_embedding
         retriever.observe = observe
         model.before_call = budget.before_model
         model.observe = observe
@@ -195,8 +198,9 @@ class Coordinator:
             initial[kind] = 0
             if expected > 0 and budget.remaining(kind) > 0:
                 initial[kind] = budget.take(kind, expected)
-        self.aborted = multiprocessing.get_context("spawn").RawValue("b", False)
-        self.messages = multiprocessing.get_context("spawn").Queue(maxsize=16384)
+        context = multiprocessing.get_context("forkserver")
+        self.aborted = context.RawValue("b", False)
+        self.messages = context.Queue(maxsize=16384)
         self.hooks = []
         self.connections = []
         self.threads = []
@@ -204,7 +208,7 @@ class Coordinator:
         self.workers = []
         self.errors = []
         for index in range(count):
-            parent, child = multiprocessing.get_context("spawn").Pipe()
+            parent, child = context.Pipe()
             self.connections.append(parent)
             credits = {}
             for kind, total in initial.items():

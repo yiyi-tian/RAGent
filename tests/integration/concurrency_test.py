@@ -52,6 +52,27 @@ class ConcurrencyTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_queue_timeout_rejects_before_worker_is_free(self):
+        server = RunningServer(
+            "--worker-threads", "1", "--task-capacity", "1", "--queue-timeout-ms", "100"
+        )
+        try:
+            with server.connect() as active, server.connect() as queued:
+                active.sendall(frame(request_id=1))
+                wait_for_log(server, "stage=task_start req=1")
+                queued.sendall(frame(request_id=2))
+                kind, identity, body = receive(queued)
+                self.assertEqual((kind, identity, body["code"]), (101, 2, "SERVER_BUSY"))
+                self.assertIn("排队", body["message"])
+                self.assertEqual(receive(active)[0], 100)
+                self.assertNotIn(
+                    b"stage=task_start req=2", os.pread(server.log.fileno(), 1024 * 1024, 0)
+                )
+                queued.sendall(frame(request_id=3))
+                self.assertEqual(receive(queued)[0], 100)
+        finally:
+            server.close()
+
     def test_pipelined_responses_stay_in_request_order(self):
         os.environ["RAGENT_TEST_DELAY_FIRST_ONLY"] = "1"
         try:
