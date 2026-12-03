@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=log,
+                start_new_session=True,
             )
             stdout = process.stdout
             assert stdout is not None
@@ -38,11 +40,16 @@ class WorkerIntegrationTests(unittest.TestCase):
                 children = (
                     Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
                 )
-                children = [
+                forkservers = [
                     child
                     for child in children
-                    if b"spawn_main" in Path(f"/proc/{child}/cmdline").read_bytes()
+                    if b"multiprocessing.forkserver" in Path(f"/proc/{child}/cmdline").read_bytes()
                 ]
+                self.assertEqual(len(forkservers), 1)
+                forkserver = forkservers[0]
+                children = (
+                    Path(f"/proc/{forkserver}/task/{forkserver}/children").read_text().split()
+                )
                 self.assertEqual(len(children), 4)
 
                 def request(identity):
@@ -51,6 +58,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                         if local_commands:
                             body = {
                                 "request_id": str(identity),
+                                "mode": "cmd",
                                 "query": "输出目录",
                                 "workspace": {"name": "fixture"},
                             }
@@ -72,6 +80,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                             body = {
                                 "request_id": str(identity),
+                                "mode": "cmd",
                                 "task_state": state,
                                 "results": [
                                     {
@@ -91,11 +100,12 @@ class WorkerIntegrationTests(unittest.TestCase):
                         else:
                             body = {
                                 "request_id": str(identity),
+                                "mode": "chat",
                                 "query": "测试问题",
                             }
                             connection.request(
                                 "POST",
-                                "/tasks",
+                                "/agent",
                                 json.dumps(body),
                                 {"Content-Type": "application/json"},
                             )
@@ -114,8 +124,11 @@ class WorkerIntegrationTests(unittest.TestCase):
                     os.kill(int(children[0]), signal.SIGKILL)
                     self.assertNotEqual(process.wait(timeout=45), 0)
                 else:
-                    process.terminate()
+                    os.killpg(process.pid, signal.SIGINT)
                     self.assertEqual(process.wait(timeout=45), 0)
+                with socket.socket() as listener:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind(("127.0.0.1", port))
                 for child in children:
                     self.assertFalse(Path(f"/proc/{child}").exists(), f"工作进程{child}未回收")
             finally:

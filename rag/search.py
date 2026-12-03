@@ -5,10 +5,14 @@ from .chunking import VERSION, distinct_matches
 MAX_QUERY_LENGTH = 4096
 
 
-def search_linux_manual(query, embedding, store, limit=5, documents=None):
-    """检索块和来源；异常表示服务不可用或响应无效。"""
+def validate_query(query):
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_LENGTH:
         raise ValueError("查询必须为 1 至 4096 字符的非空字符串")
+
+
+def search_linux_manual(query, embedding, store, limit=5, documents=None):
+    """检索块和来源；异常表示服务不可用或响应无效。"""
+    validate_query(query)
     if not 1 <= limit <= 50:
         raise ValueError("检索条数必须在 1 至 50 之间")
     vector = embedding.embed([query])[0]

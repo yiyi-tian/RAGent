@@ -35,7 +35,9 @@ def preview(report: dict, inventory: dict, cache: VectorCache) -> dict:
         "removed": removed,
         "unchanged": len(documents) - len(added) - len(changed),
         "documents": len(documents),
-        "chunks": sum(len(document["chunks"]) for document in documents.values()),
+        "chunks": sum(
+            document.get("chunk_count", len(document["chunks"])) for document in documents.values()
+        ),
         "new_vectors": len(missing),
         "new_embedding_characters": sum(len(text) for text in missing.values()),
         "warnings": report["warnings"],

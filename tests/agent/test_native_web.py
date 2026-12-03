@@ -167,7 +167,9 @@ class NativeWebTests(unittest.IsolatedAsyncioTestCase):
 
         self_outer = self
         model = Model()
-        proposal = await advance_task(new_task("查看目录", {"name": "p", "cwd": "."}), model)
+        proposal = await advance_task(
+            new_task("查看目录", "agent", {"name": "p", "cwd": "."}), model
+        )
         self.assertEqual(proposal["commands"][0]["command"], "pwd")
         result = await advance_task(
             proposal["state"],
@@ -218,7 +220,7 @@ class NativeWebTests(unittest.IsolatedAsyncioTestCase):
                 return AIMessage(content="未执行任何新操作。")
 
         with patch.dict(os.environ, {"RAGENT_MAX_MODEL_CALLS": "1"}):
-            state = new_task("搜索", {"name": "p", "cwd": "."})
+            state = new_task("搜索", "agent", {"name": "p", "cwd": "."})
         model = Model()
         result = await advance_task(state, model)
         self.assertEqual(model.calls, [[]])
@@ -249,7 +251,7 @@ class NativeWebTests(unittest.IsolatedAsyncioTestCase):
                 return AIMessage(content="联网对话回答")
 
         model = Model()
-        result = await answer("联网查询", model=model, rounds=1)
+        result = await answer("联网查询", "chat", model=model, rounds=1)
         self.assertEqual(model.allowed, [list(NATIVE_WEB_TOOLS)])
         self.assertEqual(result["text"], "联网对话回答")
 

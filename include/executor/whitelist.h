@@ -25,11 +25,6 @@ const ObserverWhitelist *observer_whitelist_current(void);
 void observer_whitelist_reload(void);
 const char *const *observer_enabled_names(void);
 int observer_whitelist_path(char *path, size_t capacity);
-/* directory由调用者持有；返回值写入state，非法内容不使用默认名单。 */
-int observer_whitelist_load_at(int directory, ObserverWhitelist *state);
-/* reset可修复内容错误；比较确认前快照。返回0成功、-1未替换、1已替换但同步失败。 */
-int observer_whitelist_save_at(int directory, const ObserverWhitelist *expected,
-    unsigned enabled, bool reset, char *error, size_t capacity);
 int observer_whitelist_save(const ObserverWhitelist *expected, unsigned enabled,
     bool reset, char *error, size_t capacity);
 /* 返回配置描述对象，由调用者释放。 */

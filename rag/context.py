@@ -6,7 +6,7 @@ from .chunking import distinct_matches
 
 
 class ManualContext:
-    """构建后只读，可由检索线程共享；重新入库后需重建。"""
+    """构建后只读，可在同一进程内复用；手册索引变更后需重建。"""
 
     def __init__(self, chunks):
         self.documents = defaultdict(list)

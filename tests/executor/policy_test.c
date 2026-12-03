@@ -20,7 +20,7 @@ int main(void)
         { "git status --short", 1 },
         { "git log --oneline -n 5", 1 },
         { "git diff --stat", 1 },
-        { "ls && (pwd | cat)", 1 },
+        { "ls && (pwd | cat)", 3 },
         { "ls || pwd; cat README.md", 1 },
         { "ls; touch file", 2 },
         { "touch a && ls", 2 },

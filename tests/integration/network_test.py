@@ -125,7 +125,7 @@ os.execv(sys.argv[1], sys.argv[1:])
             pass
 
     def test_wire_example_and_64_bit_id(self):
-        self.assertTrue(frame().startswith(b"POST /v1/agent HTTP/1.1\r\n"))
+        self.assertTrue(frame().startswith(b"POST /v1/chat HTTP/1.1\r\n"))
         with self.server.connect() as connection:
             request_id = 0x12345678ABCDEF01
             connection.sendall(frame(request_id=request_id))
@@ -136,21 +136,14 @@ os.execv(sys.argv[1], sys.argv[1:])
 
     def test_modes_unicode_and_unknown_fields(self):
         with self.server.connect() as connection:
-            for identity in (1, 2, 3, 4):
+            for kind in (1, 2, 3, 4):
                 connection.sendall(
-                    frame(4, identity, dump({"query": "  你好，epoll！\n", "extra": [1, 2]}))
+                    frame(kind, kind, dump({"query": "  你好，epoll！\n", "extra": [1, 2]}))
                 )
                 self.assertEqual(
                     receive(connection),
-                    (100, identity, {"text": "server received:   你好，epoll！\n", "sources": []}),
+                    (100, kind, {"text": "server received:   你好，epoll！\n", "sources": []}),
                 )
-
-    def test_removed_mode_routes_return_not_found(self):
-        for path in (b"/v1/chat", b"/v1/rag", b"/v1/cmd"):
-            with self.subTest(path=path), self.server.connect() as connection:
-                connection.sendall(frame().replace(b"/v1/agent", path, 1))
-                with connection.makefile("rb") as response:
-                    self.assertIn(b" 404 ", response.readline())
 
     def test_fragmented_frames(self):
         data = frame()
@@ -217,7 +210,7 @@ os.execv(sys.argv[1], sys.argv[1:])
     def test_http_routes_methods_and_framing_errors(self):
         import http.client
 
-        base = b"POST /v1/agent HTTP/1.1\r\nHost: localhost\r\n"
+        base = b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
         cases = [
             (b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", 404),
             (b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
@@ -251,9 +244,9 @@ os.execv(sys.argv[1], sys.argv[1:])
         import http.client
 
         cases = [
-            (b"POST /v1/agent HTTP/1.1\r\nHost:", 10),
+            (b"POST /v1/chat HTTP/1.1\r\nHost:", 10),
             (
-                b"POST /v1/agent HTTP/1.1\r\nHost: localhost\r\n"
+                b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
                 b"Content-Length: 20\r\nContent-Type: application/json\r\n\r\n{",
                 30,
             ),
@@ -317,7 +310,7 @@ os.execv(sys.argv[1], sys.argv[1:])
                 barrier.wait(timeout=5)
                 for request_id in range(1, 11):
                     query = f"client-{index}-request-{request_id}"
-                    connection.sendall(frame(4, request_id, dump({"query": query})))
+                    connection.sendall(frame((index % 3) + 1, request_id, dump({"query": query})))
                     self.assertEqual(
                         receive(connection),
                         (100, request_id, {"text": "server received: " + query, "sources": []}),
@@ -342,23 +335,29 @@ os.execv(sys.argv[1], sys.argv[1:])
             time.sleep(0.03)
             self.assertEqual(receive(connection)[2]["text"], "server received: " + query)
 
-    def test_client_single_request(self):
-        result = self.client("--query", "--help")
-        self.assertNotIn("RAGent", result.stdout)
+    def test_client_single_request_modes(self):
+        for mode in ("agent", "chat", "rag", "cmd"):
+            result = self.client("--mode", mode, "--query", "你好")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "server received: 你好")
+            self.assertNotIn("RAGent", result.stdout)
+        result = self.client("--mode", "chat", "--query", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "server received: --help")
 
     def test_client_repl(self):
-        removed = ("/agent", "/chat", "/rag", "/cmd", "/back")
-        script = "\n".join(("普通输入", "/help", *removed, "下一题", "/status", "/exit", ""))
+        script = (
+            "普通输入\n/help\n/chat\nfirst\n/rag one-shot\nsecond\n"
+            "/agent\n/cmd\n/list\nthird\n/agent\n/status\n/exit\n"
+        )
         result = self.client(input=script)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for query in ("普通输入", "下一题"):
+        for query in ("普通输入", "first", "one-shot", "second", "third"):
             self.assertIn("server received: " + query, result.stdout)
         self.assertIn("  ____      _    ____", result.stdout)
         self.assertNotIn("第一阶段", result.stdout)
-        self.assertEqual(result.stdout.count("未知命令，输入 /help 查看帮助。"), len(removed))
-        self.assertEqual(result.stdout.count("server received: "), 2)
+        self.assertIn("检索 Linux 知识库后回答", result.stdout)
+        self.assertIn("未知命令，输入 /help 查看帮助。", result.stdout)
         self.assertNotIn("命令工具：run_command", result.stdout)
         self.assertNotIn("[问题]", result.stdout)
         self.assertNotIn("不带问题时切换模式", result.stdout)
@@ -366,16 +365,20 @@ os.execv(sys.argv[1], sys.argv[1:])
         for line in result.stdout.splitlines():
             if re.match(r"^/[a-z]+\s{2,}", line):
                 help_rows.append(line)
-        self.assertEqual(len(help_rows), 7)
-        self.assertTrue(set(removed).isdisjoint(row.split()[0] for row in help_rows))
-        self.assertTrue(any(row.startswith("/whitelist") for row in help_rows))
+        self.assertEqual(len(help_rows), 12)
+        self.assertTrue(any(row.startswith("/rules") for row in help_rows))
+        docs_help = next(row for row in help_rows if row.startswith("/docs"))
+        self.assertNotIn("/docs help", docs_help)
+        self.assertIn(
+            "输入 /rules help、/docs help、/details help 或 /permissions help", result.stdout
+        )
         for row in help_rows:
             command, description = row.split(maxsplit=1)
             self.assertEqual(row, f"{command:<14}{description}")
         self.assertNotIn("/list", "\n".join(help_rows))
         self.assertIn("默认使用 agent 模式", result.stdout.casefold())
         self.assertIn("agent>", result.stdout)
-        self.assertNotIn("chat>", result.stdout)
+        self.assertIn("chat>", result.stdout)
         self.assertIn("服务连接   : 正常", result.stdout)
 
     def test_agent_is_default_repl_mode(self):
@@ -386,10 +389,10 @@ os.execv(sys.argv[1], sys.argv[1:])
     def test_client_usage_errors(self):
         for args in (
             ("--mode", "rag"),
-            ("--mode", "agent", "--query", "q"),
+            ("--query", "q"),
             ("--port", "-1"),
             ("--mode", "unknown", "--query", "q"),
-            ("--query", "  "),
+            ("--mode", "chat", "--query", "  "),
         ):
             self.assertEqual(self.client(*args).returncode, 2)
 
@@ -655,7 +658,7 @@ class ClientPeerTests(unittest.TestCase):
                     os.write(master, b"/exit\n")
                     self.assertEqual(process.wait(timeout=5), 0)
 
-    def run_peer(self, response, timeout_ms=2000):
+    def run_peer(self, response, timeout_ms=500, mode="chat", expected_type=1):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
@@ -667,6 +670,8 @@ class ClientPeerTests(unittest.TestCase):
                     str(listener.getsockname()[1]),
                     "--timeout-ms",
                     str(timeout_ms),
+                    "--mode",
+                    mode,
                     "--query",
                     "hello",
                 ],
@@ -677,7 +682,7 @@ class ClientPeerTests(unittest.TestCase):
             listener.settimeout(5)
             with listener.accept()[0] as connection:
                 connection.settimeout(5)
-                self.assertEqual(receive(connection)[0:2], (4, 1))
+                self.assertEqual(receive(connection)[0:2], (expected_type, 1))
                 if response is not None:
                     # 按字节发送，验证客户端也处理半包。
                     for byte in response:
@@ -702,7 +707,9 @@ class ClientPeerTests(unittest.TestCase):
         self.assertIn("非法检索来源", result[2])
 
     def test_agent_client_uses_agent_request_type(self):
-        result = self.run_peer(frame(100, 1, dump({"text": "answer", "sources": []})))
+        result = self.run_peer(
+            frame(100, 1, dump({"text": "answer", "sources": []})), mode="agent", expected_type=4
+        )
         self.assertEqual(result[:2], (0, "answer\n"))
 
     def test_default_repl_sends_agent_request_type(self):
@@ -750,6 +757,8 @@ class ClientPeerTests(unittest.TestCase):
                         str(listener.getsockname()[1]),
                         "--timeout-ms",
                         "1800",
+                        "--mode",
+                        "chat",
                         "--query",
                         "hello",
                     ],
@@ -823,7 +832,7 @@ class ClientPeerTests(unittest.TestCase):
         self.assertIn("INVALID_REQUEST", result[2])
 
     def test_wrong_id_and_type(self):
-        for reply in (frame(100, 2, dump({"text": "answer", "sources": []})), frame(4, 1)):
+        for reply in (frame(100, 2, dump({"text": "answer", "sources": []})), frame(1, 1)):
             self.assertEqual(self.run_peer(reply)[0], 1)
 
     def test_timeout_without_retry(self):

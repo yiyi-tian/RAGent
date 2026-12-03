@@ -23,13 +23,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.tool_calls[0]["args"]["query"], "如何使用epoll")
 
+    async def test_modes(self):
+        for mode, count in [("chat", 0), ("rag", 1), ("cmd", 1), ("agent", 2)]:
+            result = await answer("测试", mode)
+            self.assertEqual(len(result["actions"]), count)
+
     async def test_invalid_tool_and_partial_failure(self):
         calls = [
             {"name": "diagnose", "args": {"target": "invalid"}, "id": "1"},
             {"name": "unknown", "args": {}, "id": "2"},
         ]
         model = Script([AIMessage(content="", tool_calls=calls), AIMessage(content="结束")])
-        result = await answer("测试", model, tools=("search_linux_manual", "diagnose"))
+        result = await answer("测试", "agent", model)
         self.assertEqual([a["status"] for a in result["actions"]], ["failed", "failed"])
 
     async def test_limit(self):
@@ -41,12 +46,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        self.assertIn(
-            "限制",
-            (await answer("测试", model, rounds=1, tools=("search_linux_manual", "diagnose")))[
-                "text"
-            ],
-        )
+        self.assertIn("限制", (await answer("测试", "agent", model, rounds=1))["text"])
 
     async def test_timeout(self):
         class Slow:
@@ -55,7 +55,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return AIMessage(content="完成")
 
         with self.assertRaises(ModelError) as raised:
-            await answer("测试", Slow(), timeout=0.01)
+            await answer("测试", "chat", Slow(), timeout=0.01)
         self.assertEqual(raised.exception.code, "UPSTREAM_TIMEOUT")
 
     async def test_multiple_rounds_and_context(self):
@@ -76,9 +76,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self_outer = self
-        result = await answer("测试", Model(), tools=("search_linux_manual", "diagnose"))
+        result = await answer("测试", "agent", Model())
         self.assertEqual(len(result["actions"]), 2)
-        self.assertEqual((await answer("另一个请求"))["actions"], [])
+        self.assertEqual((await answer("另一个请求", "chat"))["actions"], [])
 
     async def test_mode_permission(self):
         model = Script(
@@ -90,9 +90,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 AIMessage(content="结束"),
             ]
         )
-        result = await answer("测试", model)
+        result = await answer("测试", "chat", model)
         self.assertEqual(result["actions"], [])
-        self.assertIn("RAGent客户端", result["text"])
+        self.assertIn("/agent或/cmd", result["text"])
 
     async def test_success_survives_failure(self):
         calls = [
@@ -100,7 +100,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             {"name": "diagnose", "args": {"target": 1}, "id": "2"},
         ]
         model = Script([AIMessage(content="", tool_calls=calls), AIMessage(content="结束")])
-        result = await answer("测试", model, tools=("search_linux_manual", "diagnose"))
+        result = await answer("测试", "agent", model)
         self.assertCountEqual(
             [action["status"] for action in result["actions"]], ["success", "failed"]
         )
@@ -117,9 +117,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
             result = await answer(
-                "测试",
-                Script([AIMessage(content="", tool_calls=calls)]),
-                tools=("search_linux_manual", "diagnose"),
+                "测试", "agent", Script([AIMessage(content="", tool_calls=calls)])
             )
             self.assertIn("限制", result["text"])
             self.assertEqual(result["actions"], [])
@@ -143,9 +141,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 {"name": "search_linux_manual", "args": {"query": "测试"}, "id": str(index)}
             )
         model = Script([AIMessage(content="", tool_calls=calls), AIMessage(content="结束")])
-        task = asyncio.create_task(
-            answer("测试", model, retriever=retrieve, tools=("search_linux_manual", "diagnose"))
-        )
+        task = asyncio.create_task(answer("测试", "agent", model, retriever=retrieve))
         try:
             await asyncio.wait_for(entered.wait(), 1)
         finally:

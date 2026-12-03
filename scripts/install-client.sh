@@ -21,8 +21,8 @@ for license in "$staging"/share/licenses/ragent/*.txt; do
     mv -f -- "$license" "$prefix/share/licenses/ragent/"
 done
 wrapper=$(mktemp "$prefix/bin/.ragent-XXXXXX")
-printf '#!/usr/bin/env bash\nset -euo pipefail\nenv_file=%q\nclient=%q\n' \
-    "$project_dir/.env" "$prefix/libexec/ragent/agent" > "$wrapper"
+printf '#!/usr/bin/env bash\nset -euo pipefail\nenv_file=%q\nclient=%q\nexport RAGENT_DOCS_HELPER=%q\n' \
+    "$project_dir/.env" "$prefix/libexec/ragent/agent" "$project_dir/scripts/docs.sh" > "$wrapper"
 cat >> "$wrapper" <<'WRAPPER'
 # 在子Shell读取受信任的部署配置，仅将两项命令代理传给客户端。
 if [[ -f $env_file ]]; then
@@ -54,4 +54,27 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable ragent-command-reaper.service
 systemctl --user restart ragent-command-reaper.service
-printf '客户端已安装：%s/bin/ragent\n请将 %s/bin 加入 PATH，在任务目录运行 ragent。\n' "$prefix" "$prefix"
+
+# Bash 的登录终端和普通交互终端读取不同文件，配置可重复加载。
+login_profile="$HOME/.profile"
+if [[ -f $HOME/.bash_profile ]]; then
+    login_profile="$HOME/.bash_profile"
+elif [[ -f $HOME/.bash_login ]]; then
+    login_profile="$HOME/.bash_login"
+fi
+bin_dir=$(printf '%s' "$prefix/bin" | sed "s/'/'\"'\"'/g")
+path_rule="    *:'$bin_dir':*) ;;"
+for startup_file in "$login_profile" "$HOME/.bashrc"; do
+    if [[ -f $startup_file ]] && grep -Fxq -- "$path_rule" "$startup_file"; then
+        continue
+    fi
+    cat >> "$startup_file" <<PATH_SETUP
+
+# RAGent 客户端
+case ":\${PATH-}:" in
+$path_rule
+    *) export PATH='$bin_dir'\${PATH:+":\$PATH"} ;;
+esac
+PATH_SETUP
+done
+printf '客户端已安装：%s/bin/ragent\n新开 Bash 终端后，在任务目录运行 ragent。\n' "$prefix"

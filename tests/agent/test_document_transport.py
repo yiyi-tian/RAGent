@@ -7,8 +7,10 @@ import re
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -16,9 +18,9 @@ from rag.document_import import preview, synchronize
 from rag.document_store import DocumentStore
 from rag.documents import scan_documents
 from rag.manual_import import VectorCache
-from rag.services import Qdrant
+from rag.services import Embedding, Qdrant
 from ragent.__main__ import create_app
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from tests.document_fixtures import FixtureEmbedding, pdf_bytes
 
 
@@ -50,12 +52,13 @@ class EvidenceModel:
                 ],
             )
         source = ""
+        reference = ""
         for line in evidence.splitlines():
-            heading = re.match(r"^\[\d+\] (.+)$", line)
+            heading = re.match(r"^(\[证据\d+\]) (.+)$", line)
             if heading is not None:
-                source = heading.group(1)
+                reference, source = heading.groups()
             elif query in line:
-                return AIMessage(content=f"依据 {source}：{line}")
+                return AIMessage(content=f"依据 {source}：{line}{reference}")
         return AIMessage(content="检索证据不足。")
 
 
@@ -71,6 +74,26 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         self.sources = self.root / "sources"
         self.sources.mkdir()
         self.embedding = FixtureEmbedding()
+
+        async def embed(request):
+            payload = await request.json()
+            vectors = self.embedding.embed(payload["input"])
+            return web.json_response(
+                {
+                    "data": [
+                        {"index": index, "embedding": vector}
+                        for index, vector in enumerate(vectors)
+                    ]
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/embeddings", embed)
+        embedding_server = TestServer(app)
+        await embedding_server.start_server()
+        self.addAsyncCleanup(embedding_server.close)
+        self.embedding.base_url = str(embedding_server.make_url("/")).rstrip("/")
+
         self.alias = "docs_tcp_" + uuid.uuid4().hex[:12]
         url = os.environ["RAGENT_TEST_QDRANT_URL"]
         self.documents = DocumentStore(
@@ -81,7 +104,17 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup(self.clean_collections)
         await asyncio.to_thread(self.prepare)
-        self.retriever = ManualRetriever(self.embedding, self.manual, documents=self.documents)
+        embedding = Embedding(self.embedding.base_url, self.embedding.model, "fixture")
+        redis_url = os.environ.get("RAGENT_TEST_REDIS_URL", "")
+        with patch.dict(
+            os.environ,
+            {
+                "RAGENT_RETRIEVAL_REDIS_URL": redis_url,
+                "RAGENT_RETRIEVAL_REDIS_INDEX_VERSION": self.alias,
+                "RAGENT_RETRIEVAL_CACHE_TTL_SECONDS": "60",
+            },
+        ):
+            self.retriever = AsyncManualRetriever(embedding, self.manual, documents=self.documents)
         self.addAsyncCleanup(self.retriever.close)
         self.backend = TestServer(
             create_app(model=EvidenceModel(), retriever=self.retriever, client_commands=True)
@@ -149,12 +182,14 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
             self.server.terminate()
         await asyncio.wait_for(self.server.communicate(), 10)
 
-    async def client(self, query):
+    async def client(self, query, mode="rag"):
         program = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
         process = await asyncio.create_subprocess_exec(
             str(program),
             "--port",
             str(self.port),
+            "--mode",
+            mode,
             "--query",
             query,
             cwd=self.root,
@@ -177,12 +212,19 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         markdown = await self.client("mdkey00")
         self.assertIn("Markdown source fact", markdown)
         self.assertIn("guide.md，安装，行3", markdown)
-        self.assertNotIn("即将执行", markdown)
+        agent = await self.client("mdkey00", "agent")
+        self.assertIn("Markdown source fact", agent)
+        self.assertNotIn("即将执行", agent)
 
     async def test_updated_alias_is_visible_without_restart(self):
         self.assertIn("PDF source fact", await self.client("pdfkey00"))
         (self.sources / "guide.pdf").write_bytes(pdf_bytes(["pdfkey00 updated evidence"]))
         await asyncio.to_thread(self.import_documents)
+        shared = self.retriever.shared_cache
+        if shared is not None:
+            self.retriever.manual_cache.clear()
         output = await self.client("pdfkey00")
+        if shared is not None:
+            self.assertEqual(shared.counts["hit"], 1)
         self.assertIn("updated evidence", output)
         self.assertNotIn("PDF source fact", output)

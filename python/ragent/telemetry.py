@@ -87,7 +87,7 @@ def model_metadata(model) -> dict:
 def telemetry_middleware(model):
     @web.middleware
     async def collect(request, handler):
-        if request.path != "/tasks":
+        if request.path not in ("/agent", "/tasks"):
             return await handler(request)
         usage = ModelUsage()
         token = CURRENT_USAGE.set(usage)

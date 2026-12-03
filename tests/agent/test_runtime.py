@@ -1,18 +1,16 @@
-"""请求截止时间、线程协作取消及非付费就绪检查。"""
+"""请求截止时间、异步取消及非付费就绪检查。"""
 
 import asyncio
-import threading
 import time
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from rag.runtime import REQUEST_STATE, RequestExpired, RequestState, remaining_timeout
-from rag.services import Qdrant, ServiceError, request_json
+from rag.services import Embedding, Qdrant, ServiceError, request_json
 from ragent.__main__ import create_app
 from ragent.agent import answer
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -49,40 +47,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             REQUEST_STATE.reset(token)
 
     async def test_running_retrieval_cannot_start_next_call_after_cancel(self):
-        started = threading.Event()
-        release = threading.Event()
-        stopped = threading.Event()
-        observed = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+        address = "http://127.0.0.1:1"
 
-        def search(*args):
-            state = REQUEST_STATE.get()
-            self.assertIsNotNone(state)
+        async def embed(query):
+            self.assertIsNotNone(REQUEST_STATE.get())
             started.set()
-            try:
-                release.wait(3)
-                try:
-                    remaining_timeout(20)
-                except RequestExpired:
-                    observed.append("cancelled")
-                    raise
-                self.fail("取消后仍然继续检索")
-            finally:
-                stopped.set()
+            await release.wait()
+            return [1.0]
 
-        retriever = ManualRetriever(SimpleNamespace(), SimpleNamespace(), workers=1)
-        self.addAsyncCleanup(retriever.close)
-        with patch("ragent.retrieval.search_linux_manual", side_effect=search):
-            task = asyncio.create_task(
-                answer("问题", retriever=retriever, timeout=2, evidence_required=True)
-            )
+        retrieve = AsyncManualRetriever(
+            Embedding(address, "fixture", "fixture"),
+            Qdrant(address, "manual", "fixture", address),
+            workers=1,
+            cache_ttl=0,
+            embed_query=embed,
+        )
+        self.addAsyncCleanup(retrieve.close)
+        transport = await retrieve.start()
+        with patch.object(transport, "search_manual", new=AsyncMock()) as search:
+            task = asyncio.create_task(answer("问题", "rag", retriever=retrieve, timeout=2))
             try:
-                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                await asyncio.wait_for(started.wait(), 2)
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
-                release.set()
-                self.assertTrue(await asyncio.to_thread(stopped.wait, 2))
-                self.assertEqual(observed, ["cancelled"])
+                search.assert_not_awaited()
             finally:
                 release.set()
                 if not task.done():

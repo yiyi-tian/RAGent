@@ -28,7 +28,7 @@ class WhitelistTaskTests(unittest.IsolatedAsyncioTestCase):
         workspace: dict = {"name": "fixture"}
         if supported:
             workspace["whitelist_management"] = True
-        return new_task("移除git的宿主机观察资格", workspace)
+        return new_task("移除git的宿主机观察资格", "agent", workspace)
 
     async def test_capability_is_required(self):
         model = ManagementModel()

@@ -6,27 +6,27 @@ Python Agent内部HTTP接口见[模块接口](module-interfaces.md)。
 
 ## 接口
 
-业务请求统一发送至 `POST /v1/agent`。已移除的模式路由返回 HTTP 404，旧调用方需更新请求路径。
-未登记工作区的连接可对话、联网或检索，命令提案需要先登记工作区。
-
 | 方法与路径 | 内部业务消息 | 作用 |
 |---|---|---|
 | GET /health | PING / PONG | C服务存活与缓存模型配置 |
 | POST /v1/session | SESSION_OPEN / SESSION_READY | 工作区登记与能力协商 |
-| POST /v1/agent | AGENT_REQUEST | 对话、检索及受控命令任务 |
+| POST /v1/chat | CHAT_REQUEST | 无本地工具对话 |
+| POST /v1/rag | RAG_REQUEST | 知识库问答 |
+| POST /v1/cmd | CMD_REQUEST | 命令任务 |
+| POST /v1/agent | AGENT_REQUEST | 默认综合模式 |
 | POST /v1/tasks/{id}/results | COMMAND_RESULT | 执行结果与任务续行 |
 | POST /v1/tasks/{id}/question | COMMAND_QUESTION | 确认前追问、查证与修改方案 |
 | POST /v1/tasks/{id}/heartbeat | TASK_HEARTBEAT / TASK_STATUS | 校验任务与续期 |
 | POST /v1/tasks/{id}/cancel | TASK_CANCEL | 取消整个任务 |
 
-表中的大写名称仅供实现描述，不作为数字类型在线上传输。路由决定请求类型。
+表中的大写名称仅供实现描述，不作为数字类型在线上传输。请求由路由决定模式。
 可选头部`Ragent-Request-Id`为正十进制64位整数；未提供时服务端按连接递增分配。
 官方客户端提供该头部，新请求ID递增，续行使用原任务ID，路径与头部必须一致。
 会话和工作区绑定连接；续行还须携带当前一次性continuation令牌，不允许跨连接使用。
 
 ```bash
 curl -H 'Content-Type: application/json' \
-  -d '{"query":"什么是epoll？"}' http://127.0.0.1:9000/v1/agent
+  -d '{"query":"什么是epoll？"}' http://127.0.0.1:9000/v1/chat
 ```
 
 所有响应为JSON对象，保留业务字段，并包含字符串`request_id`与`kind`。
@@ -40,11 +40,27 @@ kind取值为response、error、command_proposal、whitelist_proposal、question
 
 下文业务示例省略上述两个信封字段。
 
+## 流式回答
+
+客户端在四种模式请求及工具结果续行中发送 `Accept: application/x-ndjson`。
+普通客户端、固定响应和未启用流式的模型继续收发单条 JSON 响应。
+需要确认的命令提案和确认前追问继续使用原有 JSON 交互。
+
+开始生成正文后，C 服务返回 HTTP 200、`Content-Type: application/x-ndjson`
+和 `Transfer-Encoding: chunked`。每个分块包含一条以换行结尾的 JSON 记录。
+正文增量包含 `kind: "text_delta"`、`request_id` 和 `delta`，终态仍采用原有的
+`response` 或 `error` 对象。终态之后发送 HTTP 结束分块。流开始后的业务错误由终态
+`error` 表示。终态正文仍完整返回，用于记录历史和用量，客户端只显示一次。
+
+C 到 Python 使用相同的媒体类型。多节点部署的 HAProxy 转发这个内部连接，
+C 服务使用 libcurl 处理 HTTP 分块，并按换行区分上游记录。
+
 ## HTTP边界与错误
 
 POST必须提供Content-Length及application/json，可声明UTF-8 charset；GET /health不接受消息体。
 头部最多16 KiB、64项，消息体最多1 MiB，响应信封也计入上限。长度以UTF-8字节计算。
-使用picohttpparser增量解析HTTP头；请求和响应均使用固定长度消息体，不支持chunked或压缩。
+使用 picohttpparser 增量解析 HTTP 头。请求和普通 JSON 响应使用固定长度消息体。
+仅协商后的流式响应使用 chunked，消息体不压缩。
 重复或冲突Content-Length、同时出现Transfer-Encoding与Content-Length等歧义报文拒绝并关闭连接。
 不支持Expect请求头。HTTP/1.1必须提供唯一非空Host。
 
@@ -57,20 +73,21 @@ POST必须提供Content-Length及application/json，可声明UTF-8 charset；GET
 | 410 | 授权等待过期，UPSTREAM_TIMEOUT |
 | 411 / 413 / 431 | 缺Content-Length / 消息体超限 / 头部超限 |
 | 415 / 417 / 501 | 不支持媒体类型或压缩 / Expect / Transfer-Encoding |
-| 503 | SERVER_BUSY，任务队列满或上游限流 |
+| 503 | SERVER_BUSY，任务队列满、排队超时或上游限流 |
 | 502 / 504 / 500 | UPSTREAM_UNAVAILABLE / UPSTREAM_TIMEOUT / INTERNAL_ERROR |
 
 JSON及业务字段错误在边界可信时可继续使用连接；HTTP报文错误返回错误后关闭。
-响应包含Content-Length、Content-Type、Cache-Control: no-store和Connection。
+固定长度响应包含 Content-Length、Content-Type、Cache-Control: no-store 和 Connection。
 HTTP/1.1默认keep-alive，HTTP/1.0默认close，遵守Connection设置。
 同一连接顺序处理请求，前一响应发送完成后再处理下一请求，缓冲与队列保持有界。
 接收超时仅约束正在组装的报文，不限制交互空闲时间、模型计算或用户确认等待。
+标准部署使用 64 条任务队列和 3 秒排队预算，超出时返回 `503 / SERVER_BUSY`。
 
 ## 业务字段
 
 ### 业务请求
 
-AGENT_REQUEST 使用：
+CHAT_REQUEST、RAG_REQUEST、CMD_REQUEST、AGENT_REQUEST共用：
 
 ```json
 {
@@ -106,11 +123,12 @@ RESPONSE统一包含text字符串和sources数组：
 }
 ```
 
-执行检索的 Agent 返回来源，否则 sources 为空。形状如下：
+CHAT、CMD 及固定响应的 sources 为空。RAG 和执行检索的 AGENT 按正文首次引用顺序
+返回有效的检索来源，同一片段只返回一次。正文没有引用时，sources 为空。
 
 ```json
 {
-  "text": "ls -a 可以显示隐藏文件。",
+  "text": "ls -a 可以显示隐藏文件。[证据1]",
   "sources": [
     {
       "source": "ls(1)",
@@ -133,7 +151,7 @@ score为对应来源检索器的分数，两个来源的数值不可直接比较
 工具调用；模拟诊断明确标注模拟性质。模型内部消息不通过HTTP返回。
 达到调用限制或总时限时，部分响应须明确未完成状态，不能将工具失败伪报为成功。
 
-编码后的响应也必须满足1 MiB限制。不能截断已编码JSON；结果过大且业务层未预先限制时，返回小体积INTERNAL_ERROR。命令输出超限使用专用错误码。
+编码后的响应也必须满足1 MiB限制。不能截断已编码JSON；结果过大且业务层未预先限制时，返回小体积INTERNAL_ERROR。CMD输出超限使用专用错误码。
 
 ### 可选模型统计
 
@@ -197,10 +215,10 @@ code用于程序判断，message用于展示，不应解析message文字；messa
 等待超时后客户端关闭连接，报告结果未知，不自动重试，不将request_id视为幂等保证。
 客户端应保持双向连接直到完成响应，不支持发送侧半关闭。
 
-## 7. 命令提案与续行
+## 命令提案与续行
 
 客户端先发送SESSION_OPEN：`{"name":"my-project","revisions":true}`，服务端返回SESSION_READY。
-名称仅用于显示，不是远程可选择的宿主机路径。Agent 初始请求仍为query对象。
+名称仅用于显示，不是远程可选择的宿主机路径。CMD/AGENT初始请求仍为query对象。
 COMMAND_PROPOSAL与初始请求使用相同request_id，例如：
 
 ```json
@@ -212,9 +230,9 @@ commands为1至4项；id非空且至多128字节，command非空且至多16384�
 客户端独立验证整个提案，重新分级，必要时从本地TTY确认；执行结果按令牌仅提交一次。
 
 命令提案只包含id、command、cwd；网络和凭证不设提案字段或授权消息。
-容器默认联网，执行授权仅来自客户端本地权限策略：通过策略的宿主机只读观察免确认，
-容器命令默认逐条TTY确认，
-用户可通过/permissions在当前客户端会话启用免确认；该设置不通过协议传输，服务端不能修改。
+普通容器命令默认联网并要求本地确认。符合本地规则的只读观察及精确放行免确认，
+精确放行使用无网络容器。危险规则强制确认，禁止规则直接拦截。
+`/permissions` 只切换本会话普通容器命令的确认方式，该设置不通过协议传输。
 客户端和Python服务须同步更新，使工具定义与本地执行策略一致。
 
 完成后COMMAND_RESULT携带同一continuation及按提案顺序的results；每项含id、status
@@ -275,12 +293,12 @@ C桥清除原提案及所有父追问状态，使旧continuation失效；保留�
 ## 白名单管理控制
 
 SESSION_OPEN可携带`whitelist_management: true`，SESSION_READY回显该能力。
-未声明能力的连接不提供管理工具，也不接收管理提案；本地直接`/whitelist`管理不依赖服务端支持。
+未声明能力的连接不提供管理工具，也不接收管理提案；本地直接`/rules`管理不依赖服务端支持。
 公开业务工具仍为检索和命令执行，manage_whitelist为独立内部控制，不解释为Shell命令。
 
-支持该能力的 Agent 请求可带`intent: "whitelist_management"`，对应`/whitelist 自然语言`，
-该任务只允许管理控制，客户端也拒绝其中的Shell提案。普通 Agent 对话可调用管理控制；
-未登记工作区的请求没有本地操作权限，用户仍可使用显式的本地`/whitelist`入口。
+支持能力的CMD/AGENT请求可带`intent: "whitelist_management"`，对应`/rules 自然语言`，
+该任务只允许管理控制，客户端也拒绝其中的Shell提案。普通AGENT/CMD对话可调用管理控制；
+CHAT/RAG不因此获得本地操作权限，用户仍可使用显式的本地`/rules`入口。
 
 管理提案使用独立的`kind=whitelist_proposal`，例如：
 
@@ -290,8 +308,11 @@ SESSION_OPEN可携带`whitelist_management: true`，SESSION_READY回显该能力
  "continuation":"32位十六进制令牌"}
 ```
 
-request仅接受action及update操作的add/remove名称数组；action为show、update或reset。
-数组最多11项，不接受路径、参数或批准字段；实际名称和配置有效性由客户端校验。
+管理请求中的 `action` 可取 `show`、`update`、`reset`、`rule_add` 或 `rule_remove`。
+`show` 可附带 `group`。兼容的 `update` 使用 `add` 和 `remove` 名称数组，
+每个数组最多 11 项，仅用于内置观察程序。
+`rule_add` 和 `rule_remove` 使用 `group` 和 `entry`，前者为 YAML 分类名称，后者为
+程序名或完整参数数组。有效规则和安全范围由客户端校验，授权来自本地确认。
 管理须单独提出，不与Shell或其他工具混在同一轮。管理确认不提供追问入口，拒绝结束整个任务。
 
 通过原任务的results接口回传单项结果，id与提案一致，scope固定为client_configuration，

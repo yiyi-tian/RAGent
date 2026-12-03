@@ -149,18 +149,13 @@ Path("restore.calls").write_text("restore")
     def test_daily_start_skips_install_build_and_cloud(self):
         self.check_start(deploy=False)
 
-    def test_deploy_accepts_legacy_confirmation_without_import(self):
-        self.check_start(deploy=True, confirm=True)
-
-    def check_start(self, deploy, confirm=False):
+    def check_start(self, deploy):
         if deploy:
             self.env["TEST_NEW_QDRANT"] = "1"
         with tempfile.TemporaryFile() as output:
             arguments = ["bash", "scripts/start.sh"]
             if deploy:
                 arguments.append("--deploy")
-            if confirm:
-                arguments.append("--yes")
             process = subprocess.Popen(
                 arguments,
                 cwd=self.root,
@@ -207,10 +202,10 @@ Path("restore.calls").write_text("restore")
                     process.terminate()
                     process.wait(timeout=15)
 
-    def test_legacy_skip_import_still_rejects_empty_collection(self):
+    def test_deploy_rejects_empty_collection(self):
         self.env["TEST_EMPTY"] = "1"
         result = subprocess.run(
-            ["bash", "scripts/start.sh", "--deploy", "--skip-import"],
+            ["bash", "scripts/start.sh", "--deploy"],
             cwd=self.root,
             env=self.env,
             capture_output=True,
@@ -257,6 +252,21 @@ Path("restore.calls").write_text("restore")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("已占用", result.stderr)
         self.assertFalse((self.root / "import.calls").exists())
+
+    def test_daily_start_reuses_port_after_server_closes_connection(self):
+        address = ("127.0.0.1", self.ports[0])
+        with socket.socket() as listener, socket.socket() as client:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(address)
+            listener.listen()
+            client.connect(address)
+            server, _ = listener.accept()
+            with server:
+                server.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(1), b"")
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(server.recv(1), b"")
+        self.check_start(deploy=False)
 
 
 if __name__ == "__main__":

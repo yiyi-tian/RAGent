@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "executor/policy.h"
-#include "executor/whitelist.h"
+#include "executor/rules.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +20,8 @@ typedef struct {
     const char *source;
     int level;
     unsigned commands;
+    bool forbidden;
+    bool confirmation;
     json_object *risks;
     json_object *programs;
 } Analysis;
@@ -300,7 +302,20 @@ static void inspect_command(TSNode node, Analysis *analysis)
         }
         ++count;
     }
+    TSNode name = ts_node_child_by_field_name(node, "name", 4);
+    char *executable = literal(name, analysis->source);
+    if (executable != NULL) {
+        const char *leaf = strrchr(executable, '/');
+        leaf = leaf == NULL ? executable : leaf + 1;
+        analysis->forbidden |= rules_named(RULE_FORBIDDEN, leaf);
+        if (rules_named(RULE_DANGEROUS, leaf)) {
+            analysis->confirmation = true;
+            risk(analysis, 2, "规则要求逐次确认");
+        }
+        free(executable);
+    }
     if (++analysis->commands > 32 || !static_arguments || count == 0) {
+        analysis->confirmation = true;
         risk(analysis, 3, "包含动态命令、展开、赋值或尚未支持的参数语法");
         goto cleanup;
     }
@@ -394,6 +409,19 @@ static void inspect_command(TSNode node, Analysis *analysis)
     if (in_list(program, observer_catalog()) && !in_list(program, observers)) {
         risk(analysis, 3, "该观察命令未在宿主机白名单启用，须在容器中执行");
     }
+    if (strcmp(program, "find") == 0) {
+        for (size_t index = 1; index < count; ++index) {
+            const char *path = words[index];
+            if (path[0] == '-' || strcmp(path, "(") == 0 || strcmp(path, "!") == 0) {
+                break;
+            }
+            if (path[0] == '/' || strcmp(path, "..") == 0 ||
+                strncmp(path, "../", 3) == 0 || strstr(path, "/..") != NULL) {
+                risk(analysis, 3, "find 起点须为工作区内相对路径");
+                break;
+            }
+        }
+    }
     for (size_t index = 1; index < count; ++index) {
         if (policy_protected_path(words[index])) {
             risk(analysis, 3, "涉及受保护文件，在执行环境中不可访问");
@@ -434,6 +462,9 @@ static void inspect_node(TSNode node, Analysis *analysis, unsigned depth)
     const char *type = ts_node_type(node);
     if (strcmp(type, "command") == 0) {
         inspect_command(node, analysis);
+    } else if (strcmp(type, "subshell") == 0) {
+        analysis->confirmation = true;
+        risk(analysis, 3, "子 Shell 需要逐次确认");
     } else if (strcmp(type, "heredoc_redirect") == 0) {
         bool quoted = false;
         uint32_t count = ts_node_named_child_count(node);
@@ -497,6 +528,75 @@ static void inspect_node(TSNode node, Analysis *analysis, unsigned depth)
     }
 }
 
+static bool static_command(TSNode node, const char *source, size_t words)
+{
+    if (ts_node_named_child_count(node) != words) {
+        return false;
+    }
+    for (size_t i = 0; i < words; ++i) {
+        TSNode word = ts_node_named_child(node, (uint32_t)i);
+        if (type_is(word, "command_name")) {
+            word = ts_node_named_child(word, 0);
+        }
+        if (type_is(word, "word")) {
+            size_t end = ts_node_end_byte(word);
+            for (size_t offset = ts_node_start_byte(word); offset < end; ++offset) {
+                if (strchr("*?[", source[offset]) != NULL) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool direct_allowed(json_object *argv)
+{
+    const char *program = json_object_get_string(json_object_array_get_idx(argv, 0));
+    const char *const dynamic[] = {
+        "sh", "bash", "dash", "zsh", "fish", "ksh", "env", "eval", "exec", "command",
+        "busybox", "xargs", "perl", "ruby", "node", "awk", "sed", NULL,
+    };
+    if (in_list(program, dynamic) || strncmp(program, "python", 6) == 0) {
+        return false;
+    }
+    size_t count = json_object_array_length(argv);
+    bool compiler = strcmp(program, "gcc") == 0;
+    bool output = false;
+    bool output_next = false;
+    for (size_t i = 1; i < count; ++i) {
+        const char *word = json_object_get_string(json_object_array_get_idx(argv, i));
+        if (policy_protected_path(word)) {
+            return false;
+        }
+        if (strcmp(program, "find") == 0 &&
+            (strcmp(word, "/") == 0 || word[0] == '/' || strstr(word, "..") ||
+             strncmp(word, "-exec", 5) == 0 || strncmp(word, "-ok", 3) == 0 ||
+             strcmp(word, "-delete") == 0 || strncmp(word, "-f", 2) == 0)) {
+            return false;
+        }
+        if (!compiler) {
+            continue;
+        }
+        if (output_next) {
+            if (!*word || word[0] == '-' || word[0] == '/' || strstr(word, "..") ||
+                strspn(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
+                    != strlen(word)) {
+                return false;
+            }
+            output = true;
+            output_next = false;
+        } else if (strcmp(word, "-o") == 0 && !output) {
+            output_next = true;
+        } else if (strcmp(word, "-Wall") != 0 && strcmp(word, "-Wextra") != 0 &&
+                   strcmp(word, "-O2") != 0 &&
+                   (word[0] == '-' || word[0] == '@' || word[0] == '/' || strstr(word, ".."))) {
+            return false;
+        }
+    }
+    return !compiler || (output && !output_next);
+}
+
 json_object *command_policy(const char *command)
 {
     Analysis analysis = {
@@ -508,6 +608,8 @@ json_object *command_policy(const char *command)
     TSParser *parser = ts_parser_new();
     TSTree *tree = NULL;
     const char *denial = NULL;
+    json_object *direct = NULL;
+    json_object *static_argv = NULL;
     size_t length = strlen(command);
     policy_protected_names();
     if (!observer_whitelist_current()->valid) {
@@ -524,7 +626,24 @@ json_object *command_policy(const char *command)
             denial = "命令存在语法错误，未执行";
         } else {
             inspect_node(ts_tree_root_node(tree), &analysis, 0);
-            if (analysis.commands == 0) {
+            TSNode root = ts_tree_root_node(tree);
+            if (analysis.commands == 1 && json_object_array_length(analysis.programs) == 1 &&
+                ts_node_child_count(root) == 1 &&
+                type_is(ts_node_named_child(root, 0), "command")) {
+                TSNode node = ts_node_named_child(root, 0);
+                json_object *entry = json_object_array_get_idx(analysis.programs, 0);
+                json_object *argv = json_object_object_get(entry, "argv");
+                if (static_command(node, command, json_object_array_length(argv))) {
+                    static_argv = argv;
+                    if (!analysis.forbidden && !analysis.confirmation && rules_exact(argv) &&
+                        direct_allowed(argv) && analysis.level != 1) {
+                        direct = argv;
+                    }
+                }
+            }
+            if (analysis.forbidden) {
+                denial = "命令被 rules.yaml 禁止";
+            } else if (analysis.commands == 0) {
                 denial = "命令不包含可执行步骤";
             }
         }
@@ -539,6 +658,15 @@ json_object *command_policy(const char *command)
     json_object_object_add(result,
         "environment",
         json_object_new_string(analysis.level == 1 ? "host_readonly" : "container"));
+    if (static_argv != NULL) {
+        json_object_object_add(result, "static_argv", json_object_get(static_argv));
+    }
+    if (direct != NULL) {
+        risk(&analysis, 2, "已授权的精确调用，在无网络容器中执行，可写入工作区");
+        json_object_object_add(result, "direct_argv", json_object_get(direct));
+    }
+    json_object_object_add(result, "force_confirmation",
+        json_object_new_boolean(analysis.confirmation));
     json_object_object_add(result, "risks", analysis.risks);
     json_object_object_add(result, "programs", analysis.programs);
     json_object_object_add(

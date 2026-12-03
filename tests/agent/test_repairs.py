@@ -29,7 +29,7 @@ def command(text, name="run_command"):
 
 class RepairTests(unittest.IsolatedAsyncioTestCase):
     def task(self, history=None):
-        return new_task("创建程序", {"name": "project", "cwd": "."}, history)
+        return new_task("创建程序", "cmd", {"name": "project", "cwd": "."}, history)
 
     async def test_normal_failure_returns_facts_to_model(self):
         model = PlanModel(
@@ -133,7 +133,7 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         model = PlanModel([command("改用Python", "revise_task"), command("touch new.py")])
         revised = await advance_task(question, model)
         self.assertTrue(revised["replaces_pending"])
-        self.assertNotIn("mode", revised["state"])
+        self.assertEqual(revised["state"]["mode"], "cmd")
         self.assertEqual(revised["commands"][0]["command"], "touch new.py")
         self.assertEqual(json.dumps(initial["state"]), before)
         self.assertNotIn("touch original", str(model.messages[-1]))
@@ -182,7 +182,7 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
             {"role": "assistant", "content": "删除已完成。"},
         ]
         model = PlanModel([AIMessage(content="你刚才要求删除three_sum.py。")])
-        await answer("刚才问了什么", model=model, history=history)
+        await answer("刚才问了什么", "chat", model=model, history=history)
         users = [m.content for m in model.messages[0] if isinstance(m, HumanMessage)]
         self.assertEqual(users, ["删除three_sum.py", "刚才问了什么"])
         state = self.task(history)

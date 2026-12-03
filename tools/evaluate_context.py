@@ -86,9 +86,7 @@ async def compare_answers(cases, results, directory, budget, identities=ANSWER_C
             async def retrieve(query):
                 return format_matches(matches)
 
-            result = await answer(
-                case["query"], model, timeout=120, retriever=retrieve, evidence_required=True
-            )
+            result = await answer(case["query"], "rag", model, timeout=120, retriever=retrieve)
             write_json(path, {"id": identity, "variant": variant, "result": result})
             print(f"回答完成：{identity} {variant}", flush=True)
 

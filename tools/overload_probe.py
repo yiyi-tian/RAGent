@@ -40,7 +40,7 @@ async def probe(settings):
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                 connected = time.monotonic()
                 body = json.dumps({"query": settings["query"]}).encode()
-                writer.write(frame(4, identity, body))
+                writer.write(frame(2, identity, body))
                 await writer.drain()
                 sent = time.monotonic()
                 kind, returned, payload = await receive_async(reader)

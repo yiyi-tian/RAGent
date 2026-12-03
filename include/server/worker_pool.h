@@ -23,7 +23,13 @@ typedef struct {
  * 创建失败返回 NULL；调用方通过 worker_pool_destroy 释放。
  */
 WorkerPool *worker_pool_create(unsigned threads, unsigned task_capacity, unsigned result_capacity,
-                               unsigned timeout_ms);
+                               unsigned timeout_ms, unsigned queue_timeout_ms);
+/* 网络线程摘取一条已过期的排队任务，直接向原连接投递拒绝结果。
+ * 无过期项时缩短 wait_ms，以便在队首预算到期时再次检查。
+ */
+int worker_pool_expire(WorkerPool *pool, WorkItem *item, int *wait_ms);
+/* 连接取消后唤醒上游 I/O 线程，固定响应服务无需处理。 */
+void worker_pool_wake(WorkerPool *pool);
 int worker_pool_event_fd(const WorkerPool *pool);
 /* 成功时转移frame所有权，并保留可选lifetime的内部引用；不转移调用方的lifetime引用。
  * 失败时所有权均保持不变。 */

@@ -86,7 +86,7 @@ static int reject(uint64_t id, unsigned status, const char *message, Frame *repl
 
 int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
 {
-    bool initial = request->type == MESSAGE_AGENT_REQUEST;
+    bool initial = request->type == MESSAGE_CMD_REQUEST || request->type == MESSAGE_AGENT_REQUEST;
     bool continuing = request->type == MESSAGE_COMMAND_RESULT
         || request->type == MESSAGE_TASK_CANCEL || request->type == MESSAGE_TASK_HEARTBEAT
         || request->type == MESSAGE_COMMAND_QUESTION;
@@ -144,11 +144,11 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
     json_object *next = json_object_new_object();
     int status;
     if (initial) {
-        if (bridge->request_id != 0) {
+        if (bridge->workspace == NULL || bridge->request_id != 0) {
             json_object_put(body);
             json_object_put(next);
             return reject(
-                request->request_id, 409, "同连接只能有一个命令任务", reply);
+                request->request_id, 409, "请先登记本地工作区，且同连接只能有一个命令任务", reply);
         }
         Frame checked = { 0 };
         status = handle_fixed_request(request, &checked);
@@ -173,22 +173,16 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             }
             json_object_object_add(next, "intent", json_object_get(intent));
         }
+        bridge->request_id = request->request_id;
+        bridge->mode = request->type;
+        bridge->remaining_ms = 120000;
         json_object_object_add(
             next, "query", json_object_get(json_object_object_get(body, "query")));
+        json_object_object_add(next, "workspace", json_object_get(bridge->workspace));
         json_object *history = json_object_object_get(body, "history");
         if (history != NULL) {
             json_object_object_add(next, "history", json_object_get(history));
         }
-        if (bridge->workspace == NULL) {
-            /* 未登记工作区的请求只传递已校验字段，不建立命令任务。 */
-            status = set_body(request, next);
-            json_object_put(body);
-            json_object_put(next);
-            return status == 0 ? 2 : -1;
-        }
-        bridge->request_id = request->request_id;
-        bridge->remaining_ms = 120000;
-        json_object_object_add(next, "workspace", json_object_get(bridge->workspace));
     } else {
         const char *token = text_field(body, "continuation");
         if (!bridge->waiting || request->request_id != bridge->request_id || token == NULL
@@ -299,7 +293,10 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             strcpy(parent->continuation, bridge->continuation);
             bridge->state = NULL;
         }
-        request->type = MESSAGE_AGENT_REQUEST;
+        if (bridge->question_depth != 0 || request->type != MESSAGE_COMMAND_RESULT) {
+            request->stream = false;
+        }
+        request->type = bridge->mode;
     }
     bridge->waiting = false;
     bridge->continuation[0] = '\0';

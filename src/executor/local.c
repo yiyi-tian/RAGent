@@ -283,7 +283,10 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         return result("cancelled", "任务已过期或连接失效，未执行", "none");
     }
     int level = json_object_get_int(json_object_object_get(policy, "level"));
-    bool needs_confirmation = require_confirmation && level != 1;
+    bool needs_confirmation = json_object_get_boolean(
+        json_object_object_get(policy, "force_confirmation")) ||
+        (require_confirmation && level != 1 &&
+         json_object_object_get(policy, "direct_argv") == NULL);
     char image[72];
     if (needs_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
         json_object_put(policy);
@@ -320,7 +323,8 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
     }
     observer_whitelist_reload();
     const ObserverWhitelist *latest = observer_whitelist_current();
-    if (!latest->valid || latest->enabled != whitelist.enabled) {
+    if (!latest->valid || latest->enabled != whitelist.enabled ||
+        latest->revision != whitelist.revision) {
         json_object_put(policy);
         return result("failed", "确认期间白名单已变化，请重新提出命令；未执行", "none");
     }

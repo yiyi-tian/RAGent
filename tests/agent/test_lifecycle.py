@@ -15,8 +15,8 @@ class LifecycleTests(unittest.TestCase):
         arguments = ["ragent-server", "--model", "deepseek", "--retrieval", "qdrant"]
         with (
             patch.object(sys, "argv", arguments),
-            patch("ragent.__main__.create_retriever", return_value=retriever),
-            patch("ragent.__main__.DeepSeekModel", side_effect=ValueError("受控配置错误")),
+            patch("ragent.retrieval.create_retriever", return_value=retriever),
+            patch("ragent.model.DeepSeekModel", side_effect=ValueError("受控配置错误")),
         ):
             with self.assertRaisesRegex(ValueError, "受控配置错误"):
                 main()
@@ -38,8 +38,8 @@ class LifecycleTests(unittest.TestCase):
 
         with (
             patch.object(sys, "argv", arguments),
-            patch("ragent.__main__.create_retriever", return_value=retriever),
-            patch("ragent.__main__.DeepSeekModel", return_value=model),
+            patch("ragent.retrieval.create_retriever", return_value=retriever),
+            patch("ragent.model.DeepSeekModel", return_value=model),
             patch("ragent.__main__.web.run_app", side_effect=run),
         ):
             with self.assertRaisesRegex(OSError, "受控关闭失败"):

@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from typing import Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
 
@@ -21,28 +22,8 @@ class Script:
 
 
 class TaskTests(unittest.IsolatedAsyncioTestCase):
-    def task(self):
-        return new_task("查看项目再修改", {"name": "project", "cwd": "."})
-
-    async def test_request_without_workspace_rejects_command_proposal(self):
-        model = Script(
-            [
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"name": "run_command", "args": {"command": "pwd"}, "id": "forbidden"}
-                    ],
-                ),
-                AIMessage(content="当前无法操作工作区"),
-            ]
-        )
-        result = await advance_task(new_task("查看工作区"), model)
-        self.assertEqual(result["kind"], "final")
-        self.assertNotIn("run_command", model.allowed[0])
-        self.assertIn("search_linux_manual", model.allowed[0])
-        message = model.messages[1][-1]
-        self.assertIsInstance(message, ToolMessage)
-        self.assertIn("工具未授权", str(message.content))
+    def task(self, mode: Literal["cmd", "agent"] = "cmd"):
+        return new_task("查看项目再修改", mode, {"name": "project", "cwd": "."})
 
     async def test_pause_and_resume_preserves_tool_identity(self):
         model = Script(
@@ -92,15 +73,27 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                         {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "search"},
                     ],
                 ),
-                AIMessage(content="有证据的说明"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "again"}
+                    ],
+                ),
+                AIMessage(content="有证据的说明[证据1]。重复引用[证据1]，无效引用[证据99]。"),
             ]
         )
 
         async def retrieve(query):
             self.assertIn("查看项目再修改", query)
-            return {"text": "手册证据", "sources": [{"source": "pwd(1)"}]}
+            return {
+                "text": "手册证据",
+                "sources": [
+                    {"source": "pwd(1)", "chunk_id": "pwd", "text": "手册证据", "score": 0.9},
+                    {"source": "meeting.pdf", "chunk_id": "pdf", "text": "会议", "score": 0.5},
+                ],
+            }
 
-        proposal = await advance_task(self.task(), model, retrieve)
+        proposal = await advance_task(self.task("agent"), model, retrieve)
         final = await advance_task(
             proposal["state"],
             model,
@@ -109,7 +102,10 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         )
         results = [message for message in model.messages[1] if isinstance(message, ToolMessage)]
         self.assertEqual([message.tool_call_id for message in results], ["command", "search"])
-        self.assertEqual(final["sources"], [{"source": "pwd(1)"}])
+        repeated = model.messages[2][-1]
+        self.assertIsInstance(repeated, ToolMessage)
+        self.assertIn("[证据1] pwd(1)", repeated.content)
+        self.assertEqual([source["chunk_id"] for source in final["sources"]], ["pwd"])
 
     async def test_cancel_never_calls_model_again(self):
         model = Script(
@@ -198,7 +194,7 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        state = new_task("先检索，再操作", {"name": "fixture"})
+        state = new_task("先检索，再操作", "agent", {"name": "fixture"})
         state["actions"].append(
             {"tool": "run_command", "status": "success", "summary": "此前已完成写入"}
         )
@@ -283,7 +279,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        proposal = await advance_task(new_task("创建文件", {"name": "test"}), model)
+        proposal = await advance_task(new_task("创建文件", "cmd", {"name": "test"}), model)
         return proposal["state"]
 
     async def test_question_keeps_original_tool_context_unchanged(self):
@@ -376,12 +372,17 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                         }
                     ],
                 ),
-                AIMessage(content="重定向会覆盖已有目标。"),
+                AIMessage(content="重定向会覆盖已有目标[证据1]。"),
             ]
         )
 
         async def retrieve(query):
-            return {"text": "重定向说明", "sources": [{"source": "bash(1)"}]}
+            return {
+                "text": "重定向说明",
+                "sources": [
+                    {"source": "bash(1)", "chunk_id": "bash", "text": "重定向说明", "score": 0.9}
+                ],
+            }
 
         final = await advance_task(
             new_question_task(parent, "write", "解释重定向"), model, retrieve

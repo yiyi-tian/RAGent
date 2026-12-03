@@ -10,6 +10,9 @@
 #define RAGENT_MAX_BODY_SIZE (1024U * 1024U)
 
 typedef enum {
+    MESSAGE_CHAT_REQUEST = 1,
+    MESSAGE_RAG_REQUEST = 2,
+    MESSAGE_CMD_REQUEST = 3,
     MESSAGE_AGENT_REQUEST = 4,
     MESSAGE_COMMAND_RESULT = 5,
     MESSAGE_TASK_CANCEL = 6,
@@ -23,6 +26,7 @@ typedef enum {
     MESSAGE_TASK_STATUS = 104,
     MESSAGE_QUESTION_RESPONSE = 105,
     MESSAGE_WHITELIST_PROPOSAL = 106,
+    MESSAGE_TEXT_DELTA = 107,
     MESSAGE_PING = 200,
     MESSAGE_PONG = 201
 } MessageType;
@@ -34,6 +38,7 @@ typedef struct {
     size_t body_length;
     unsigned http_status;
     bool http_close;
+    bool stream;
 } Frame;
 
 typedef struct {
@@ -42,6 +47,10 @@ typedef struct {
     size_t capacity;
     unsigned http_status;
     size_t header_length;
+    bool stream;
+    bool stream_close;
+    bool allow_stream;
+    size_t streamed_bytes;
 } FrameDecoder;
 
 void frame_decoder_init(FrameDecoder *decoder);

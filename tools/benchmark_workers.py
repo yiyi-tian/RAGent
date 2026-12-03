@@ -21,7 +21,7 @@ from typing import cast
 from aiohttp import web
 from ragent.errors import ModelError
 from ragent.workers import WorkerGroup
-from tools.benchmark_agent import Budget, REQUEST, RETRIEVAL_QUERIES, instrument_services
+from tools.benchmark_agent import Budget, REQUEST, RETRIEVAL_QUERIES
 from tools.benchmark_agent import memory, stage_summary
 from tools.performance_common import percentile
 
@@ -131,7 +131,10 @@ class WorkerHooks:
                 )
             )
 
-        instrument_services(retriever.embedding, retriever.store, budget, observe)
+        async def before_embedding():
+            await asyncio.to_thread(budget.take, "embedding")
+
+        retriever.before_embedding = before_embedding
         retriever.observe = observe
         model.before_call = budget.before_model
         model.observe = observe
@@ -139,7 +142,7 @@ class WorkerHooks:
         @web.middleware
         async def correlate(request, handler):
             nonlocal begun, completed
-            if request.path != "/tasks" or request.method != "POST":
+            if request.path != "/agent" or request.method != "POST":
                 return await handler(request)
             data = await request.json()
             begun = True
@@ -147,11 +150,10 @@ class WorkerHooks:
             try:
                 response = await handler(request)
                 failed = response.status >= 400
-                if not failed and bool(data.get("query")):
+                if not failed and data["mode"] != "chat":
                     body = json.loads(response.body)
                     failed = (
                         not body.get("sources")
-                        or body.get("status") == "incomplete"
                         or any(a["status"] != "success" for a in body.get("actions", []))
                         or body.get("text", "").startswith(("请求超时", "达到工具"))
                     )
@@ -196,8 +198,9 @@ class Coordinator:
             initial[kind] = 0
             if expected > 0 and budget.remaining(kind) > 0:
                 initial[kind] = budget.take(kind, expected)
-        self.aborted = multiprocessing.get_context("spawn").RawValue("b", False)
-        self.messages = multiprocessing.get_context("spawn").Queue(maxsize=16384)
+        context = multiprocessing.get_context("forkserver")
+        self.aborted = context.RawValue("b", False)
+        self.messages = context.Queue(maxsize=16384)
         self.hooks = []
         self.connections = []
         self.threads = []
@@ -205,7 +208,7 @@ class Coordinator:
         self.workers = []
         self.errors = []
         for index in range(count):
-            parent, child = multiprocessing.get_context("spawn").Pipe()
+            parent, child = context.Pipe()
             self.connections.append(parent)
             credits = {}
             for kind, total in initial.items():
@@ -290,7 +293,7 @@ async def clients(port, args):
             if args.mode in ("mixed", "agent"):
                 requests.append({"kind": 4, "query": "请检索 Linux 手册后回答：" + query})
             if args.mode in ("mixed", "rag"):
-                requests.append({"kind": 4, "query": query})
+                requests.append({"kind": 2, "query": query})
         child = await asyncio.create_subprocess_exec(
             "build/socket-probe", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
         )
@@ -325,7 +328,7 @@ async def clients(port, args):
                 async with asyncio.timeout(130):
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     body = json.dumps({"query": query}).encode()
-                    writer.write(frame(4, identity, body))
+                    writer.write(frame(2 if mode == "rag" else 4, identity, body))
                     await writer.drain()
                     row["sent_s"] = time.monotonic()
                     kind, returned, payload = await receive_async(reader)
@@ -416,7 +419,7 @@ async def measure_workers(args):
             config.update(
                 port=0,
                 worker_threads=args.workers,
-                agent_url=f"http://127.0.0.1:{python_port}/tasks",
+                agent_url=f"http://127.0.0.1:{python_port}/agent",
             )
             config_path = path.with_suffix(".server.json")
             config_path.write_text(json.dumps(config))

@@ -4,9 +4,17 @@ set -euo pipefail
 umask 077
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_dir"
-if ! command -v curl >/dev/null; then
+missing_packages=()
+for package in build-essential cmake pkg-config libjson-c-dev libyaml-dev libcurl4-openssl-dev \
+    libreadline-dev curl; do
+    package_status=$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)
+    if [[ $package_status != 'install ok installed' ]]; then
+        missing_packages+=("$package")
+    fi
+done
+if (( ${#missing_packages[@]} )); then
     sudo apt-get update
-    sudo apt-get install -y curl
+    sudo apt-get install -y "${missing_packages[@]}"
 fi
 python_executable="$project_dir/.venv/bin/python"
 if [[ ! -x $python_executable ]]; then

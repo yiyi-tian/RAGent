@@ -73,28 +73,30 @@ class Integration(unittest.TestCase):
 
                 kind, _ = exchange(7, 1, {"name": "fixture"})
                 self.assertEqual(kind, 103)
-                for identity in range(2, 6):
-                    kind, payload = exchange(4, identity, {"query": "测试"})
-                    self.assertEqual(kind, 102)
-                    results = []
-                    for command in payload["commands"]:
-                        self.assertEqual(command["command"], "pwd")
-                        results.append(
+                for mode in range(1, 5):
+                    identity = mode + 1
+                    kind, payload = exchange(mode, identity, {"query": "测试"})
+                    if mode in (3, 4):
+                        self.assertEqual(kind, 102)
+                        results = []
+                        for command in payload["commands"]:
+                            self.assertEqual(command["command"], "pwd")
+                            results.append(
+                                {
+                                    "id": command["id"],
+                                    "status": "success",
+                                    "effect": "none",
+                                    "text": "fixture-directory",
+                                }
+                            )
+                        kind, payload = exchange(
+                            5,
+                            identity,
                             {
-                                "id": command["id"],
-                                "status": "success",
-                                "effect": "none",
-                                "text": "fixture-directory",
-                            }
+                                "continuation": payload["continuation"],
+                                "results": results,
+                            },
                         )
-                    kind, payload = exchange(
-                        5,
-                        identity,
-                        {
-                            "continuation": payload["continuation"],
-                            "results": results,
-                        },
-                    )
                     self.assertEqual(kind, 100)
                     self.assertIn("actions", payload)
         finally:

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from ragent.agent import answer
 from ragent.history import history_messages
-from ragent.prompts import current_time_message
+from ragent.prompts import current_time_message, mode_instruction
 from ragent.tasks import new_task
 
 
@@ -33,10 +33,10 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
-        for evidence_required in (False, True):
+        for mode in ("chat", "rag"):
             model = Model()
-            result = await answer("请删除two_sum", model=model, evidence_required=evidence_required)
-            self.assertIn("RAGent客户端", result["text"])
+            result = await answer("请删除two_sum", mode, model=model)
+            self.assertIn("/agent或/cmd", result["text"])
             self.assertNotIn("success", result["text"])
             self.assertFalse(any(action["tool"] == "run_command" for action in result["actions"]))
             self.assertEqual(model.calls, 1)
@@ -90,12 +90,16 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             async def ainvoke(self, messages, allowed):
                 return AIMessage(content=text)
 
-        result = await answer("请返回含answer和execution字段的JSON示例", model=Model())
+        result = await answer("请返回含answer和execution字段的JSON示例", "chat", model=Model())
         self.assertEqual(result["text"], text)
 
     def test_command_modes_require_actual_results_instead_of_history_claims(self):
-        state = new_task("查看two_sum", {"name": "project", "cwd": "."})
-        self.assertIn("收到对应执行结果", str(state["messages"]))
+        for mode in ("agent", "cmd"):
+            state = new_task("查看two_sum", mode, {"name": "project", "cwd": "."})
+            self.assertIn(f"当前为{mode.upper()}模式", str(state["messages"]))
+            self.assertIn("收到对应执行结果", str(state["messages"]))
+        self.assertIn("原生联网", mode_instruction("chat"))
+        self.assertIn("仅能检索Linux手册", mode_instruction("rag"))
 
     def test_clock_refreshes_after_midnight_with_explicit_timezone(self):
         zone = timezone(timedelta(hours=8))

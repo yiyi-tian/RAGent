@@ -8,6 +8,7 @@ typedef struct {
     char host[INET_ADDRSTRLEN];
     char agent_url[1024];
     unsigned agent_timeout_ms;
+    unsigned queue_timeout_ms;
     unsigned port;
     unsigned max_connections;
     unsigned max_pending_bytes;

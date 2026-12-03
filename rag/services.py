@@ -57,7 +57,7 @@ class ServiceError(Exception):
 
 
 def initialize_http_clients(clients, lock):
-    """检索线程独占连接，创建者在线程退出后统一关闭。"""
+    """离线入库线程独占连接，创建者在线程退出后统一关闭。"""
     HTTP_STATE.clients = {}
     HTTP_STATE.direct_clients = {}
     HTTP_STATE.owner = clients
@@ -163,6 +163,10 @@ def http_error_code(error: urllib.error.HTTPError, headers) -> str:
         response = json.loads(error.read(4096))
     except (ValueError, OSError):
         return ""
+    return provider_error_code(response, headers)
+
+
+def provider_error_code(response, headers) -> str:
     if not isinstance(response, dict):
         return ""
     detail = response.get("error", response)
@@ -271,7 +275,8 @@ class Embedding:
         self.api_key = api_key
         self.timeout = timeout
 
-    def embed(self, texts):
+    @staticmethod
+    def validate_texts(texts):
         if not isinstance(texts, list) or not 1 <= len(texts) <= 10:
             raise ValueError("Embedding 每批须包含 1 至 10 条文本")
         if any(
@@ -279,6 +284,9 @@ class Embedding:
             for text in texts
         ):
             raise ValueError("Embedding 文本不能为空且 UTF-8 编码不得超过 8192 字节")
+
+    def embed(self, texts):
+        self.validate_texts(texts)
         response = request_json(
             "POST",
             self.base_url + "/embeddings",
@@ -288,15 +296,18 @@ class Embedding:
         )
         if response is None:
             raise ServiceError("Embedding 服务未返回响应")
+        return self.parse_vectors(response, len(texts))
+
+    def parse_vectors(self, response, count):
         data = response.get("data")
-        if not isinstance(data, list) or len(data) != len(texts):
+        if not isinstance(data, list) or len(data) != count:
             raise ServiceError("Embedding 响应数量不匹配")
-        vectors: list[list[float] | None] = [None] * len(texts)
+        vectors: list[list[float] | None] = [None] * count
         for item in data:
             if not isinstance(item, dict):
                 raise ServiceError("Embedding 响应格式错误")
             index, vector = item.get("index"), item.get("embedding")
-            if type(index) is not int or not 0 <= index < len(texts) or vectors[index] is not None:
+            if type(index) is not int or not 0 <= index < count or vectors[index] is not None:
                 raise ServiceError("Embedding 响应索引错误")
             if isinstance(vector, str):
                 try:
@@ -415,7 +426,9 @@ class Qdrant:
             raise ServiceError("Qdrant 集合缺少可信的模型或维度信息") from error
 
     def check_ready(self):
-        info = self._call("GET", timeout=2)
+        self.validate_ready(self._call("GET", timeout=2))
+
+    def validate_ready(self, info):
         try:
             dimension = info["result"]["config"]["params"]["vectors"]["size"]
         except (KeyError, TypeError) as error:
@@ -572,15 +585,7 @@ class Qdrant:
         chunks = {chunk["chunk_id"]: chunk for chunk in coarse + fine}
         frontier = list(chunks.values())
         for _ in range(2):
-            expected = {}
-            for chunk in frontier:
-                keys = ["parent_chunk_id", "entry_head_chunk_id"]
-                if chunk["chunking_version"] == "paragraph-v2":
-                    keys.extend(("previous_chunk_id", "next_chunk_id"))
-                for key in keys:
-                    identity = chunk.get(key)
-                    if identity is not None and identity not in chunks:
-                        expected[identity] = (chunk["source"], chunk["document_sha256"])
+            expected = self.context_targets(frontier, chunks)
             if not expected:
                 break
             response = self._call(
@@ -588,33 +593,59 @@ class Qdrant:
                 "/points",
                 {"ids": list(expected), "with_payload": True, "with_vector": False},
             )
-            frontier = []
-            try:
-                for point in response["result"]:
-                    payload = self._point_payload(point)
-                    identity = str(point["id"])
-                    if payload["chunk_id"] != identity or expected[identity] != (
-                        payload["source"],
-                        payload["document_sha256"],
-                    ):
-                        raise ValueError
-                    chunks[identity] = payload
-                    frontier.append(payload)
-                if any(identity not in chunks for identity in expected):
-                    raise ValueError
-            except (KeyError, TypeError, ValueError) as error:
-                raise ServiceError("Qdrant关联上下文缺失或跨越正文边界") from error
+            frontier = self.merge_context(response, expected, chunks)
         index = ManualContext(list(chunks.values()))
         # 扩库后细粒度首条也可能没有粗粒度候选，不能被半权重压出最终证据。
         return index.select_multigrain(coarse, fine, limit, fine_weight=1.5)
 
+    @staticmethod
+    def context_targets(frontier, chunks):
+        expected = {}
+        for chunk in frontier:
+            keys = ["parent_chunk_id", "entry_head_chunk_id"]
+            if chunk["chunking_version"] == "paragraph-v2":
+                keys.extend(("previous_chunk_id", "next_chunk_id"))
+            for key in keys:
+                identity = chunk.get(key)
+                if identity is not None and identity not in chunks:
+                    expected[identity] = (chunk["source"], chunk["document_sha256"])
+        return expected
+
+    def merge_context(self, response, expected, chunks):
+        frontier = []
+        try:
+            for point in response["result"]:
+                payload = self._point_payload(point)
+                identity = str(point["id"])
+                if payload["chunk_id"] != identity or expected[identity] != (
+                    payload["source"],
+                    payload["document_sha256"],
+                ):
+                    raise ValueError
+                chunks[identity] = payload
+                frontier.append(payload)
+            if any(identity not in chunks for identity in expected):
+                raise ValueError
+        except (KeyError, TypeError, ValueError) as error:
+            raise ServiceError("Qdrant关联上下文缺失或跨越正文边界") from error
+        return frontier
+
     def search(self, vector, limit, chunking_version=None):
+        result = self._call(
+            "POST", "/points/query", self.search_request(vector, limit, chunking_version)
+        )
+        return self.parse_search(result)
+
+    @staticmethod
+    def search_request(vector, limit, chunking_version=None):
         request = {"query": vector, "limit": limit, "with_payload": True}
         if chunking_version is not None:
             request["filter"] = {
                 "must": [{"key": "chunking_version", "match": {"value": chunking_version}}]
             }
-        result = self._call("POST", "/points/query", request)
+        return request
+
+    def parse_search(self, result):
         if result is None:
             raise ServiceError("Qdrant 未返回检索结果")
         try:
@@ -623,7 +654,10 @@ class Qdrant:
             raise ServiceError("Qdrant 检索响应格式错误") from error
 
     def search_multigrain(self, vector, limit):
-        index = self.search_index
+        response = self._call("POST", "/points/query/batch", self.batch_request(vector, limit))
+        return self.parse_batch(response)
+
+    def batch_request(self, vector, limit):
         searches = []
         for version in ("paragraph-v2", "entry-v3"):
             searches.append(
@@ -631,11 +665,14 @@ class Qdrant:
                     "query": vector,
                     "limit": limit,
                     # 正文已在启动时校验并加载，在线仅需实时命中ID和分数。
-                    "with_payload": index is None,
+                    "with_payload": self.search_index is None,
                     "filter": {"must": [{"key": "chunking_version", "match": {"value": version}}]},
                 }
             )
-        response = self._call("POST", "/points/query/batch", {"searches": searches})
+        return {"searches": searches}
+
+    def parse_batch(self, response):
+        index = self.search_index
         try:
             result = response["result"]
             if not isinstance(result, list) or len(result) != 2:

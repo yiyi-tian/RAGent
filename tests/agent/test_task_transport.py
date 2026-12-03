@@ -90,13 +90,12 @@ class HistoryModel:
 
 
 class UsageHistoryModel(HistoryModel):
-    def __init__(self, *, propose_command: bool):
+    def __init__(self):
         self.calls = 0
-        self.propose_command = propose_command
 
     async def ainvoke(self, messages, allowed):
         self.calls += 1
-        if self.propose_command and self.calls == 1 and "run_command" in allowed:
+        if self.calls == 1 and "run_command" in allowed:
             return AIMessage(
                 content="",
                 tool_calls=[{"name": "run_command", "args": {"command": "pwd"}, "id": "pwd"}],
@@ -291,7 +290,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         arguments = [str(client), "--port", str(self.port)]
         interactive = interactive or show_details
         if not interactive:
-            arguments.extend(["--query", "测试命令"])
+            arguments.extend(["--mode", "cmd", "--query", "测试命令"])
         environment = dict(os.environ, TERM="xterm-256color")
         environment.pop("NO_COLOR", None)
         if no_color:
@@ -329,7 +328,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             if interactive:
                 await read_until("agent>")
-                os.write(master, "测试命令\n".encode())
+                os.write(master, "/cmd 测试命令\n".encode())
             for prompt, reply in replies:
                 await read_until(prompt)
                 preview = output.decode(errors="replace").replace("\r\n", "\n")
@@ -346,7 +345,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 await read_until("agent>", timeout=145)
                 self.before_details = output.decode(errors="replace")
                 if chat_before_details:
-                    os.write(master, "新任务\n".encode())
+                    os.write(master, "/chat 新任务\n".encode())
                     await read_until("根据本地结果完成", timeout=145)
                 os.write(master, b"/details --last\n/exit\n")
             elif interactive:
@@ -377,6 +376,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             str(client),
             "--port",
             str(self.port),
+            "--mode",
+            "cmd",
             "--query",
             "测试命令",
             cwd=self.directory.name,
@@ -448,8 +449,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             output, errors = await asyncio.wait_for(
                 process.communicate(
-                    "/permissions invalid\n/permissions\n测试免确认\n"
-                    "/permissions\n恢复确认\n/exit\n".encode()
+                    "/permissions invalid\n/permissions\n/cmd 测试免确认\n"
+                    "/permissions\n/cmd 恢复确认\n/exit\n".encode()
                 ),
                 90,
             )
@@ -467,7 +468,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("需要交互确认", output.decode() + errors.decode())
         self.assertIn("当前执行权限：自动执行（本次会话有效）", output.decode())
         self.assertIn("当前执行权限：逐项确认（本次会话有效）", output.decode())
-        self.assertIn("此命令不接受参数", output.decode())
+        self.assertIn("权限参数无效，输入 /permissions help 查看用法", output.decode())
         self.assertNotIn(b"\033[", errors)
         return model
 
@@ -483,8 +484,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((Path(self.directory.name) / "auto-file").read_text(), "sandbox")
 
-    async def status_session(self, script, *, propose_command: bool = False):
-        model = UsageHistoryModel(propose_command=propose_command)
+    async def status_session(self, script):
+        model = UsageHistoryModel()
         self.model.history_model = model
         client = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
         process = await asyncio.create_subprocess_exec(
@@ -515,7 +516,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_reports_session_usage_and_current_permissions(self):
         output, model = await self.status_session(
-            "/status\nfirst\nsecond\n/status\n/permissions\n/status\n/exit\n"
+            "/status\n/chat first\n/chat second\n/status\n/permissions\n/status\n/exit\n"
         )
         self.assertNotIn("底层模型   : 未知", output)
         self.assertIn("上下文窗口 : 约 0.0%", output)
@@ -532,7 +533,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_sums_proposal_and_final_usage_once(self):
         output, model = await self.status_session(
-            "/permissions\n测试工具循环\n/status\n/exit\n", propose_command=True
+            "/permissions\n/cmd 测试工具循环\n/status\n/exit\n"
         )
         self.assertIn("Token 消耗 : 2,240 输入 / 1,456 输出", output)
         self.assertIn("上下文窗口 : 约 1.0%", output)
@@ -582,7 +583,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         for identity, history in enumerate(invalid, 2):
-            kind, _ = await self.exchange(4, identity, {"query": "new task", "history": history})
+            kind, _ = await self.exchange(3, identity, {"query": "new task", "history": history})
             self.assertEqual(kind, 101)
         history = [
             {"role": "user", "content": "previous question"},
@@ -600,7 +601,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         ]
-        kind, proposal = await self.exchange(4, 10, {"query": "new task", "history": history})
+        kind, proposal = await self.exchange(3, 10, {"query": "new task", "history": history})
         self.assertEqual(kind, 102)
         self.assertIn("previous question", str(self.model.inputs[0]))
         answers = [
@@ -719,7 +720,9 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             output, errors = await asyncio.wait_for(
-                process.communicate("读取https://example.com\n继续说明\n/exit\n".encode()),
+                process.communicate(
+                    "/chat 读取https://example.com\n/chat 继续说明\n/exit\n".encode()
+                ),
                 30,
             )
         finally:
@@ -761,7 +764,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             output, error = await asyncio.wait_for(
-                process.communicate("/permissions\n五轮观察\n/exit\n".encode()), 60
+                process.communicate("/permissions\n/cmd 五轮观察\n/exit\n".encode()), 60
             )
         finally:
             if process.returncode is None:
@@ -775,7 +778,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.model.history_model = HistoryModel()
         requests = ["/permissions", "/details"]
         for number in range(1, 19):
-            requests.append(f"record-{number}")
+            requests.append(f"/cmd record-{number}")
         requests.extend(
             [
                 "/details",
@@ -826,7 +829,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("命令 18（任务 18）", text)
         self.assertIn("output-1\n", text)
         self.assertIn("output-18\n", text)
-        self.assertEqual(text.count("用法：/details"), 5)
+        self.assertEqual(text.count("详情参数无效，输入 /details help 查看用法"), 5)
         self.assertIn("记录不存在", text)
         self.assertIn("页码不存在", text)
         model = self.model.history_model
@@ -1053,7 +1056,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             port = int(line.strip().rsplit(b":", 1)[1])
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             await exchange(reader, writer, 7, 1, {"name": "expiry-test"})
-            kind, proposal = await exchange(reader, writer, 4, 2, {"query": "创建文件"})
+            kind, proposal = await exchange(reader, writer, 3, 2, {"query": "创建文件"})
             self.assertEqual(kind, 102)
             with self.assertRaises(TimeoutError):
                 await asyncio.wait_for(reader.read(1), 2.2)
@@ -1078,7 +1081,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         kind, _ = await self.exchange(7, 1, {"name": "local-project", "revisions": True})
         self.assertEqual(kind, 103)
         kind, proposal = await self.exchange(
-            4, 2, {"query": "创建文件", "task_state": {"rounds": -100}}
+            3, 2, {"query": "创建文件", "task_state": {"rounds": -100}}
         )
         self.assertEqual(kind, 102)
         self.assertNotIn("state", proposal)
@@ -1362,7 +1365,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             stderr=asyncio.subprocess.PIPE,
         )
         output, errors = await asyncio.wait_for(
-            process.communicate("查看工作目录\n/exit\n".encode()), 15
+            process.communicate("/cmd 查看工作目录\n/exit\n".encode()), 15
         )
         self.assertEqual(process.returncode, 0, errors.decode())
         self.assertIn("根据本地结果完成", output.decode())
@@ -1379,6 +1382,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             "127.0.0.1",
             "--port",
             str(self.port),
+            "--mode",
+            "cmd",
             "--query",
             "创建文件",
             cwd=self.directory.name,

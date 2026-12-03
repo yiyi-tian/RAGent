@@ -1,4 +1,4 @@
-"""单个在线请求的截止时间与协作取消状态，可随Context传播到检索线程。"""
+"""单个在线请求的截止时间与协作取消状态，在异步请求上下文中传播。"""
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field

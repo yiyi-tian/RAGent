@@ -18,59 +18,52 @@
 
 ## 宿主机观察白名单
 
-`/whitelist`查看当前状态，修改示例：
+客户端在 `~/.config/ragent/rules.yaml` 中管理命令规则。直接输入 `/rules list`
+可查看所有分类，`/rules help` 显示用法。以下命令从交互式客户端运行，修改均要求本地确认。
 
 ```text
-/whitelist remove git
-/whitelist add git
-/whitelist reset
-/whitelist check
-/whitelist 请把git移出宿主机观察白名单
+/rules list safe_commands
+/rules remove safe_commands git
+/rules add safe_commands git
+/rules add safe_commands touch notes.txt
+/rules add conditional_commands gcc -Wall -o sum sum.c
+/rules 请添加 stat notes.txt 的无网络容器放行规则
+/rules reset
 ```
 
-也可以直接向 Agent 说“把git从宿主机观察白名单移除”。
-直接增删和检查不调用模型；自然语言由模型提出管理请求，客户端校验后处理。
-支持的名称仅为`ls、pwd、cat、head、tail、grep、find、echo、printf、wc、git`，
-默认全部启用，可逐项或全部移除。不提供任意程序的宿主机授权；新增程序须先补充C规则和边界测试。
-`file、stat、sort、uniq`等名单外程序仍可按风险在容器中执行。
+规则文件可手动编辑。标量名称用于分类中的程序匹配，数组表示完整的程序名和参数。
+增加未知程序的免确认规则时，按精确参数运行。启动命令必须存在于容器中。
 
-移除只是取消宿主机观察资格，不是禁止命令执行；白名单也不放宽参数、路径、敏感文件或内核隔离限制。
-例如启用`git`不允许`git push`进入宿主机，移除`git`后`git status`也须进入容器。
-命令链中存在未启用的观察程序时，整条命令进入容器，不分别绕过策略执行。
+```yaml
+safe_commands:
+  - ls
+  - pwd
+  - [touch, notes.txt]
+conditional_commands:
+  - [gcc, -Wall, -o, sum, sum.c]
+dangerous_commands: [rm, mv, cp, chmod]
+forbidden_commands: [sudo, su, apt, yum, systemctl, dd, mkfs, shutdown, reboot]
+```
 
-配置位于客户端用户的`~/.config/ragent/observer-whitelist`，每行一个名称，支持空行与`#`开头注释。
-文件不存在时使用默认11项；空文件或只有注释时禁用全部宿主机观察命令。
-重复项合并，未知名称、路径、参数、NUL及超长内容拒绝；文件不能是符号链接，须归当前用户持有，
-且目录和文件不能由其他用户写入。新文件权限为0600，大小至多8 KiB。
-非法配置停止本地命令执行，不静默恢复默认；对话、知识库检索及本地白名单管理仍可使用。
-`reset`可修复内容错误；权限、归属或文件类型错误须先由用户修复，不自动替换不安全文件。
-
-所有实际变更先展示加入和移除的差异，再从本地TTY确认一次。
-`/permissions`的自动执行不会跳过此确认；没有实际变化时提示无需修改。
-确认前拒绝或中断不写入，不能换用Shell修改配置。原子替换完成后的配置不因断连而回滚。写入采用锁与原子替换；确认期间发生并发修改时拒绝覆盖。
-后续命令立即重读配置；确认前后的有效名单不同则停止该命令，要求重新提出。
-白名单管理不计入`/details`的Shell执行记录，模型用量仍按实际调用累计。
-
-这是当前Linux用户的个人配置，不是管理员强制策略；用户本人仍可编辑该文件。
+- 默认 11 个观察程序通过内置参数和路径校验后，直接进入宿主机只读执行器。
+- 自定义精确规则只处理单条静态调用。使用原始参数进入无网络容器，工作区可读写。
+  内置解释器及执行转发工具、动态语法和危害参数不享受免确认。`gcc` 使用受限选项与相对输出路径。
+- 禁止项优先级最高，`mkfs` 同时匹配 `mkfs.*`。危险项始终要求确认。
+  黑名单匹配解析器能识别的程序，容器隔离负责约束运行时行为。
+- 缺少 `rules.yaml` 时使用默认配置；`safe_commands: []` 禁用宿主机观察。
+  `/rules reset` 恢复默认观察、安全确认和禁止规则。
+- 配置限制为 8 KiB。未知字段、重复 YAML 键、别名、非法规则和冲突会阻止执行。
+  配置须由当前用户持有，不能为符号链接或由其他用户写入。确认期间变更会阻止覆盖。
 
 ## 首次部署
 
-完成README中的C构建后，在客户端设备执行：
-
-```bash
-bash scripts/setup-command-runtime.sh
-export PATH="$HOME/.local/bin:$PATH"
-cd /你的任务目录
-ragent --host 127.0.0.1 --port 9000
-```
-
-该脚本安装独立rootless Docker服务，构建命令镜像，安装用户级客户端和资源回收服务。
+按 [README](../README.md#首次部署) 安装客户端和 rootless Docker 命令环境。安装脚本配置 Bash 的 PATH 和用户级资源回收服务。
 镜像从固定校验和的Ubuntu 24.04 amd64基础文件系统构建，需要联网下载软件包；首次构建较慢。
 日常运行不构建镜像，不改变默认Docker上下文。其他架构尚未验收。
 客户端与C服务使用HTTP/1.1长连接，兼容HTTP/1.0，双方须同步升级。
 C服务通过 `config/agent.json` 指定的内部 `/tasks` 接口调用Python Agent；
 公开接口与续行规则见[HTTP协议规范](protocol.md)。
-只需要对话或检索时，可用 `--remote-only` 启动客户端，禁用本地命令。
+仅CHAT/RAG的客户端可加 `--remote-only`，该选项禁用本地命令，不会代替用户批准。
 
 ## 确认与结果
 
@@ -89,13 +82,13 @@ C服务通过 `config/agent.json` 指定的内部 `/tasks` 接口调用Python Ag
 
 需要确认时，只有本地TTY输入 `y/yes/是` 才执行；英文不区分大小写，兼容全角英文字母、问号及空格，忽略首尾空白。
 `n/no/否`或空行取消，其他输入重新询问；非交互输入不批准。
-`/permissions`在“逐项确认”和“自动执行”之间切换，控制第二、三级命令的确认要求。
-只读观察在两种模式下均直接执行，白名单变更在两种模式下均单独确认。
+`/permissions` 在“逐项确认”和“自动执行”之间切换，控制普通容器命令的确认要求。
+符合规则的只读观察和精确放行在两种模式下均直接执行。危险规则和配置变更始终单独确认。
 仅本次客户端会话有效，重新启动恢复逐项确认。
 免确认仅跳过逐条询问，所有命令仍展示原文及风险，拒绝规则、执行环境、超时和回收不变。
 权限不来自模型、服务端或环境变量；Ctrl+C重连保留本次会话设置。
 
-命令原文使用加粗浅蓝高亮，`NO_COLOR`、`TERM=dumb`或非TTY使用纯文本，不截断；终端控制字符转义后展示。执行使用同一原始命令字符串。
+命令原文使用加粗浅蓝高亮，`NO_COLOR`、`TERM=dumb`或非TTY使用纯文本，不截断；终端控制字符转义后展示。普通容器执行保留原始命令字符串，精确放行使用解析后的参数。
 支持追问的服务端会显示`? 追问`；输入`?`或`？`再输入问题，可以连续追问。
 解释性追问期间原命令不执行、不改写，结束后重新完整展示原命令和风险，
 仍须输入`y`才执行。空追问回车返回确认，Ctrl+C取消整个任务。
@@ -175,7 +168,7 @@ no-new-privileges。容器内UID 0映射为宿主机普通用户，以保证新�
 扩展观察命令时，同时补充允许参数和拒绝参数的C边界测试。
 写入与向外行动复用容器执行和本地会话确认策略，不为新工具增加宿主机执行入口。
 模型只表达操作意图；解析、授权、挂载、网络与资源限制由客户端统一落实。
-C网络服务负责客户端HTTP接入，工作线程通过内部HTTP接口调用Python Agent；
+C 网络线程负责客户端 HTTP 接入，上游 I/O 线程通过 libcurl multi 调用 Python Agent；
 epoll线程不执行命令，也不调用模型或检索。
 
 会话摘要仅提供最近8轮问题、回答及最多4条执行摘要，每条消息至多2048字节；完整输出通过/details查看。
@@ -184,10 +177,10 @@ epoll线程不执行命令，也不调用模型或检索。
 
 ## 模型原生联网
 
-Agent 可使用 DeepSeek 原生联网工具 deepseek_web_search 和 deepseek_read_url，
+CHAT、AGENT和CMD向DeepSeek声明deepseek_web_search与deepseek_read_url，
 由服务商自主搜索网页、图片和读取链接；不启动本地Shell，也不需要逐项确认搜索。
 业务函数工具仅包含search_linux_manual和run_command；revise_task及manage_whitelist属于内部控制。
-manage_whitelist 只在客户端声明支持该能力时提供，不执行Shell、不在服务端写配置。
+manage_whitelist只在支持该能力的客户端AGENT/CMD任务中提供，不执行Shell、不在服务端写配置。
 下载及其他本地命令仍由客户端分级、按当前权限确认，并在规定环境内执行。
 
 联网与函数工具并用时按接口要求开启低强度思考；仅对话联网保持非思考模式。

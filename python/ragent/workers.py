@@ -20,6 +20,8 @@ def split_limit(total, count, index):
 
 
 def worker_entry(listener, stop, start, ready, listening, options, index, configure):
+    # 终端 Ctrl+C 交由监督进程统一处理，工作进程按共享停止标志回收资源。
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ["RAGENT_MODEL_CONCURRENCY"] = str(
         split_limit(options["model_concurrency"], options["workers"], index)
     )
@@ -87,10 +89,12 @@ class WorkerGroup:
         if not 1 <= options["model_concurrency"] <= 256:
             raise ValueError("模型总并发必须为1至256")
         if not 1 <= options["retrieval_workers"] <= 64:
-            raise ValueError("检索总线程必须为1至64")
+            raise ValueError("检索总并发必须为1至64")
         split_limit(options["model_concurrency"], options["workers"], 0)
         split_limit(options["retrieval_workers"], options["workers"], 0)
-        self.context = multiprocessing.get_context("spawn")
+        # 只在独立的派生进程中预加载模块，事件循环和在线客户端仍在子进程中创建。
+        multiprocessing.set_forkserver_preload(["ragent.model", "ragent.retrieval", "ragent.tasks"])
+        self.context = multiprocessing.get_context("forkserver")
         # 信号处理及进程强杀不能依赖跨进程Condition的唤醒确认。
         self.stop_event = self.context.RawValue("b", False)
         self.start_event = self.context.RawValue("b", False)

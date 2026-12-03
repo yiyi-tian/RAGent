@@ -11,13 +11,12 @@ from pathlib import Path
 import resource
 import socket
 import sys
-import threading
 import time
 
 from aiohttp import web
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragent.__main__ import create_app
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from rag.services import configured_services
 from tools.benchmark_agent import memory, percentile
 from tools.compare_rag import write_json
@@ -30,15 +29,13 @@ class ControlledEmbedding:
         self.vector = vector
         self.delay = delay
         self.calls = 0
-        self.lock = threading.Lock()
 
-    def embed(self, texts):
-        if texts != [self.query]:
+    async def embed(self, query):
+        if query != self.query:
             raise ValueError("受控试验只允许冻结的查询")
-        with self.lock:
-            self.calls += 1
-        time.sleep(self.delay)
-        return [self.vector]
+        self.calls += 1
+        await asyncio.sleep(self.delay)
+        return self.vector
 
 
 class ControlledModel:
@@ -108,8 +105,7 @@ async def main_async(args):
     embedding, store = configured_services()
     fake_embedding = ControlledEmbedding(case["query"], vectors[0], args.embedding_delay)
     # 覆盖云端调用；Qdrant 的模型、地址身份仍使用当前配置校验。
-    embedding.embed = fake_embedding.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=fake_embedding.embed)
     model = ControlledModel(args.model_concurrency, args.model_delay)
     runner = web.AppRunner(
         create_app(retrieve, model, 120), access_log=None, handler_cancellation=True
@@ -138,7 +134,7 @@ async def main_async(args):
             worker_threads=args.workers,
             task_capacity=1024,
             result_capacity=256,
-            agent_url=f"http://127.0.0.1:{python_port}/tasks",
+            agent_url=f"http://127.0.0.1:{python_port}/agent",
             agent_timeout_ms=125000,
         )
         path = directory / f"config-{count}.json"
@@ -216,7 +212,8 @@ async def main_async(args):
                             reader, writer = await asyncio.open_connection("127.0.0.1", port)
                             writers.append(writer)
                             body = json.dumps({"query": case["query"]}).encode()
-                            writer.write(frame(4, identity, body))
+                            mode = 2 if identity % 2 == 0 else 4
+                            writer.write(frame(mode, identity, body))
                             await writer.drain()
                             row["code"] = await receive(reader, identity)
                     except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
@@ -248,7 +245,7 @@ async def main_async(args):
                             "mode": "business",
                             "requests": [
                                 {"kind": 4, "query": case["query"]},
-                                {"kind": 4, "query": case["query"]},
+                                {"kind": 2, "query": case["query"]},
                             ],
                         }
                         output, _ = await asyncio.wait_for(

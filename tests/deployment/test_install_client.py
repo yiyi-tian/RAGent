@@ -21,7 +21,7 @@ class ClientInstallTests(unittest.TestCase):
         shutil.copyfile(source, self.project / "scripts/install-client.sh")
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.prefix = self.root / "installed"
+        self.prefix = self.root / "installed files"
         self.work = self.root / "workspace"
         self.work.mkdir()
         (self.project / ".env").write_text(
@@ -104,6 +104,33 @@ class ClientInstallTests(unittest.TestCase):
     def test_installs_dependency_licenses(self):
         license_file = self.prefix / "share/licenses/ragent/tree-sitter.txt"
         self.assertEqual(license_file.read_text(), "MIT")
+
+    def test_bash_startup_finds_client_without_duplicate_path_entries(self):
+        files = [self.root / ".profile", self.root / ".bashrc"]
+        before = [path.read_text() for path in files]
+        subprocess.run(
+            ["bash", str(self.project / "scripts/install-client.sh")],
+            env=self.environment,
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual([path.read_text() for path in files], before)
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                '. "$1"; . "$2"; command -v ragent; printf "%s\\n" "$PATH"',
+                "-",
+                *files,
+            ],
+            env=self.environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        command, path = result.stdout.splitlines()
+        self.assertEqual(command, str(self.prefix / "bin/ragent"))
+        self.assertEqual(path.split(os.pathsep).count(str(self.prefix / "bin")), 1)
 
     def test_loads_only_proxy_and_preserves_workspace(self):
         result = self.run_client()

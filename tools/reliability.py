@@ -20,7 +20,7 @@ import uuid
 from aiohttp import web
 from rag.services import Qdrant, ServiceError, configured_services, request_json
 from ragent.__main__ import create_app
-from ragent.retrieval import ManualRetriever
+from ragent.retrieval import AsyncManualRetriever
 from tools.controlled_scale import ControlledModel
 from tools.diagnose_retrieval import cached_queries
 from tools.performance_common import percentile
@@ -170,11 +170,11 @@ class FrozenEmbedding:
         self.case_ids = [case["id"] for case, _ in selected]
         self.vectors = {case["query"]: vector for case, vector in selected}
 
-    def embed(self, texts):
-        if len(texts) != 1 or texts[0] not in self.vectors:
+    async def embed(self, query):
+        if query not in self.vectors:
             raise ValueError("受控测试只允许冻结查询")
-        time.sleep(0.6)
-        return [self.vectors[texts[0]]]
+        await asyncio.sleep(0.6)
+        return self.vectors[query]
 
 
 @asynccontextmanager
@@ -221,7 +221,7 @@ async def harness(directory, retriever, model, workers=64):
     python_port = listener.getsockname()[1]
     try:
         await web.SockSite(runner, listener).start()
-        async with c_server(directory, f"http://127.0.0.1:{python_port}/tasks", workers) as (
+        async with c_server(directory, f"http://127.0.0.1:{python_port}/agent", workers) as (
             port,
             pid,
         ):
@@ -237,7 +237,7 @@ async def exchange(port, identity, query, mode):
         async with asyncio.timeout(130):
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             body = json.dumps({"query": query}).encode()
-            writer.write(frame(4, identity, body))
+            writer.write(frame(mode, identity, body))
             await writer.drain()
             kind, returned, response = await receive_async(reader)
             if returned != identity:
@@ -280,8 +280,7 @@ def resources(pid):
 
 async def faults(directory, embedding, store, container):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=frozen.embed)
     model = ControlledModel(32, 0.01)
     results = []
     try:
@@ -461,7 +460,7 @@ async def process_faults(directory):
 
         try:
             process = await start()
-            async with c_server(directory, f"http://127.0.0.1:{python_port}/tasks") as (port, _):
+            async with c_server(directory, f"http://127.0.0.1:{python_port}/agent") as (port, _):
                 before = await exchange(port, 1, "test", 1)
                 assert before["code"] == "OK", before
                 process.terminate()
@@ -486,14 +485,15 @@ async def process_faults(directory):
 
 async def native_smoke(directory, embedding, store):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store, workers=16)
+    retrieve = AsyncManualRetriever(
+        embedding, store, workers=16, cache_ttl=0, embed_query=frozen.embed
+    )
     model = ControlledModel(64, 0.01)
     try:
         async with harness(directory, retrieve, model, 128) as (port, _, _):
             requests = []
             for query in frozen.queries:
-                requests.extend([{"kind": 4, "query": query}, {"kind": 4, "query": query}])
+                requests.extend([{"kind": 4, "query": query}, {"kind": 2, "query": query}])
             process = await asyncio.create_subprocess_exec(
                 "build/socket-probe", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
             )
@@ -523,8 +523,7 @@ async def native_smoke(directory, embedding, store):
 
 async def soak(args, directory, embedding, store):
     frozen = FrozenEmbedding()
-    embedding.embed = frozen.embed
-    retrieve = ManualRetriever(embedding, store)
+    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0, embed_query=frozen.embed)
     model = ControlledModel(args.concurrency, 2)
     slots = asyncio.Semaphore(32)
     counts = Counter()
