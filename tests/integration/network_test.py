@@ -634,6 +634,48 @@ class ClientPeerTests(unittest.TestCase):
                 os.write(master, b"/exit\n")
                 self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_interrupt_answer_animation_keeps_response_and_connection(self):
+        with self.interactive_peer() as (listener, master, process):
+            with listener.accept()[0] as connection:
+                connection.settimeout(5)
+                self.read_terminal(master, "agent>")
+                os.write(master, "动画测试\n".encode())
+                with connection.makefile("rb", buffering=0) as stream:
+                    request_line = stream.readline()
+                    self.assertTrue(request_line.startswith(b"POST /v1/agent "))
+                    headers = {}
+                    for line in iter(stream.readline, b"\r\n"):
+                        self.assertTrue(line)
+                        name, value = line.split(b":", 1)
+                        headers[name.lower()] = value.strip()
+                    self.assertNotIn(b"accept", headers)
+                    self.assertEqual(
+                        json.loads(stream.read(int(headers[b"content-length"]))),
+                        {"query": "动画测试"},
+                    )
+                    request_id = int(headers[b"ragent-request-id"])
+
+                answer = "正文开头\n" + "中文🙂" * 160 + "\n    正文结尾"
+                source = {"source": "ls(1)", "chunk_id": "1", "text": "依据", "score": 1.0}
+                connection.sendall(frame(100, request_id, dump({
+                    "text": answer,
+                    "sources": [source],
+                })))
+                first = self.read_terminal(master, "正文开头")
+                self.assertNotIn("正文结尾", first)
+                process.send_signal(signal.SIGINT)
+                output = (first + self.read_terminal(master, "agent>")).replace("\r\n", "\n")
+                self.assertIn(answer + "\n来源：ls(1) [1]", output)
+                self.assertIn("总耗时：", output)
+                self.assertNotIn("已取消当前任务", output)
+                os.write(master, "下一问\n".encode())
+                _, next_id, body = receive(connection)
+                self.assertEqual(body["history"][-1]["content"], answer)
+                connection.sendall(frame(100, next_id, dump({"text": "继续回答", "sources": []})))
+                self.read_terminal(master, "agent>")
+                os.write(master, b"/exit\n")
+                self.assertEqual(process.wait(timeout=5), 0)
+
     def test_interactive_request_cancel_reconnects(self):
         with self.interactive_peer() as (listener, master, process):
             with listener.accept()[0] as connection:

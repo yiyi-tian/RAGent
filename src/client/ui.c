@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static ClientUI *editing_ui;
@@ -268,6 +269,57 @@ static void update_wait(ClientUI *ui, const char *phase)
     ui->last_wait_update_ms = now;
 }
 
+static void display_answer_text(ClientUI *ui, const unsigned char *data, size_t length)
+{
+    const char *term = getenv("TERM");
+    if (!ui->interactive || ui->finished_ms < 0 || *ui->interrupted ||
+        !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
+        term == NULL || strcmp(term, "dumb") == 0) {
+        terminal_write(stdout, data, length);
+        return;
+    }
+
+    /* 先按常规终端规则净化，再沿 UTF-8 字符边界输出。 */
+    char *text = terminal_text(data, length);
+    if (text == NULL) {
+        return;
+    }
+    size_t bytes = strlen(text);
+    size_t batch_size = (bytes + 63) / 64;
+    if (batch_size < 12) {
+        batch_size = 12;
+    }
+    const struct timespec interval = {.tv_nsec = 15000000};
+    int64_t started = client_monotonic_ms();
+    size_t offset = 0;
+    while (offset < bytes && !*ui->interrupted) {
+        size_t end = offset + batch_size;
+        if (end > bytes) {
+            end = bytes;
+        }
+        while (end < bytes && ((unsigned char)text[end] & 0xc0) == 0x80) {
+            ++end;
+        }
+        fwrite(text + offset, 1, end - offset, stdout);
+        fflush(stdout);
+        offset = end;
+        int64_t now = client_monotonic_ms();
+        if (offset == bytes || started < 0 || now < 0 || now - started >= 985 ||
+            *ui->interrupted) {
+            break;
+        }
+        if (nanosleep(&interval, NULL) != 0) {
+            break;
+        }
+    }
+    if (offset < bytes) {
+        fputs(text + offset, stdout);
+    }
+    /* 最终响应已到达，此时 Ctrl+C 只跳过正文动画。 */
+    *ui->interrupted = 0;
+    free(text);
+}
+
 int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType request_type)
 {
     client_ui_clear_wait(ui);
@@ -338,8 +390,8 @@ int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType req
         }
     }
     if (!frame->stream) {
-        terminal_write(stdout, (const unsigned char *)json_object_get_string(text),
-                       (size_t)json_object_get_string_len(text));
+        display_answer_text(ui, (const unsigned char *)json_object_get_string(text),
+                            (size_t)json_object_get_string_len(text));
     }
     putchar('\n');
     for (size_t index = 0; index < json_object_array_length(sources); ++index) {
@@ -703,6 +755,7 @@ void client_ui_request_begin(ClientUI *ui, MessageType type)
     ui->input_wait_ms = 0;
     ui->input_waiting = false;
     ui->started_ms = client_monotonic_ms();
+    ui->finished_ms = -1;
     ui->timed = type != MESSAGE_PING && isatty(STDOUT_FILENO);
     const char *term = getenv("TERM");
     ui->request_start_ms = ui->timed && isatty(STDERR_FILENO) && term != NULL &&
@@ -711,11 +764,19 @@ void client_ui_request_begin(ClientUI *ui, MessageType type)
     update_wait(ui, "等待服务响应");
 }
 
-void client_ui_request_end(ClientUI *ui)
+void client_ui_request_finish(ClientUI *ui)
 {
+    ui->finished_ms = client_monotonic_ms();
     client_ui_clear_wait(ui);
     ui->request_start_ms = -1;
-    int64_t finished = client_monotonic_ms();
+}
+
+void client_ui_request_end(ClientUI *ui)
+{
+    if (ui->finished_ms < 0) {
+        client_ui_request_finish(ui);
+    }
+    int64_t finished = ui->finished_ms;
     if (ui->timed && ui->started_ms >= 0 && finished >= ui->started_ms) {
         char duration[32];
         terminal_format_duration(finished - ui->started_ms - ui->input_wait_ms, duration);

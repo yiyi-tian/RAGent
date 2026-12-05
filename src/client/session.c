@@ -778,6 +778,7 @@ static int client_request(Client *client, MessageType type, const char *query)
         if (client_transport_exchange(&client->transport, type, query,
                 client->history, client_ui_animation_enabled(),
                 execute_proposals, client, &response) == 0) {
+            client_ui_request_finish(client->ui);
             if (type == MESSAGE_PING) {
                 client_status_configure(&client->status, &response);
             } else {
@@ -924,6 +925,7 @@ int client_run(const ClientOptions *options, volatile sig_atomic_t *interrupted)
         .interrupted = interrupted,
         .request_start_ms = -1,
         .last_wait_update_ms = -1,
+        .interactive = !options->once,
     };
     Client client;
     if (client_init(&client, options, &ui) != 0) {

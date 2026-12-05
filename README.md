@@ -56,7 +56,7 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
 
 - 默认 Agent 按需检索、提出命令或回答。输入 `/chat`、`/rag`、`/cmd` 切换受限模式，
   输入 `/agent` 返回默认模式。
-- 支持流式输出的模型会逐段显示最终正文。工具完成后再定稿，可能多用一次模型调用。
+- 交互终端收到完整回答后会快速逐段显示正文。按 Ctrl+C 可立即显示剩余内容。
 - `/docs help` 查看同机文档库管理。示例配置使用 `ragent_workspace_docs`。
 - `/rules help` 查看命令规则，`/details help` 查看执行记录用法，`/status` 查看会话状态。
 - 单次请求可用 `ragent --query '如何列出隐藏文件？'`。

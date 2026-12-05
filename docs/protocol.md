@@ -42,8 +42,9 @@ kind取值为response、error、command_proposal、whitelist_proposal、question
 
 ## 流式回答
 
-客户端在四种模式请求及工具结果续行中发送 `Accept: application/x-ndjson`。
-普通客户端、固定响应和未启用流式的模型继续收发单条 JSON 响应。
+RAGent 客户端接收单条 JSON 响应，在交互终端逐段显示已收到的完整正文。
+其他调用方可在四种模式请求及工具结果续行中发送
+`Accept: application/x-ndjson` 协商流式响应。固定响应和未启用流式的模型返回单条 JSON。
 需要确认的命令提案和确认前追问继续使用原有 JSON 交互。
 
 开始生成正文后，C 服务返回 HTTP 200、`Content-Type: application/x-ndjson`

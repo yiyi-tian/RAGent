@@ -10,6 +10,8 @@ typedef struct {
     int64_t last_wait_update_ms;
     bool wait_visible;
     int64_t started_ms;
+    int64_t finished_ms;
+    bool interactive;
     bool timed;
     bool input_waiting;
     int64_t input_started_ms;
@@ -23,6 +25,7 @@ void client_ui_progress(void *context, const char *phase);
 void client_ui_clear_wait(ClientUI *ui);
 void client_ui_input_wait(ClientUI *ui, bool waiting);
 void client_ui_request_begin(ClientUI *ui, MessageType type);
+void client_ui_request_finish(ClientUI *ui);
 void client_ui_request_end(ClientUI *ui);
 void client_ui_answer_header(MessageType type);
 int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType request_type);

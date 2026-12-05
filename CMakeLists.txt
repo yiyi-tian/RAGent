@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(RAGent VERSION 0.4.0 LANGUAGES C)
+project(RAGent VERSION 0.4.1 LANGUAGES C)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "RAGent currently requires Linux")

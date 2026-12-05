@@ -163,7 +163,6 @@ int client_transport_send_json(ClientTransport *transport, MessageType type,
     const char *text = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
     Frame frame = {
         .type = type,
-        .stream = type == MESSAGE_COMMAND_RESULT,
         .request_id = id,
         .body = (unsigned char *)text,
         .body_length = strlen(text),
@@ -242,7 +241,6 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
     const char *json = json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN);
     Frame request = {
         .type = type,
-        .stream = type >= MESSAGE_CHAT_REQUEST && type <= MESSAGE_AGENT_REQUEST,
         .request_id = transport->next_request_id++,
         .body = (unsigned char *)json,
         .body_length = strlen(json),

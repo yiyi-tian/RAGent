@@ -1,4 +1,4 @@
-"""验证模型尚未结束时，终端已收到正文。"""
+"""验证普通客户端回答和显式协商的流式接口。"""
 
 import asyncio
 import json
@@ -8,13 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from pydantic import SecretStr
 
 from ragent.__main__ import create_app
-from ragent.errors import ModelError
 from ragent.model import DeepSeekChat, DeepSeekModel
 from ragent.streaming import EMIT_MODEL_TEXT
 
@@ -24,10 +23,11 @@ class StreamingModel:
 
     def __init__(self):
         self.release = asyncio.Event()
-        self.fail_after_first = False
+        self.calls: list[bool] = []
 
     async def ainvoke(self, messages: list[BaseMessage], allowed: list[str]) -> AIMessage:
         sink = EMIT_MODEL_TEXT.get()
+        self.calls.append(sink is not None)
         if sink is None:
             if "run_command" in allowed and not any(
                 isinstance(message, ToolMessage) for message in messages
@@ -36,11 +36,9 @@ class StreamingModel:
                     content="",
                     tool_calls=[{"name": "run_command", "args": {"command": "pwd"}, "id": "pwd"}],
                 )
-            return AIMessage(content="等待定稿的草稿")
+            return AIMessage(content="第一段第二段第三段")
         await sink("第一段")
         await self.release.wait()
-        if self.fail_after_first:
-            raise ModelError("UPSTREAM_UNAVAILABLE", "模拟正文中断")
         await sink("第二段")
         await sink("第三段")
         return AIMessage(content="第一段第二段第三段")
@@ -117,7 +115,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             process.terminate()
             await asyncio.wait_for(process.wait(), 10)
 
-    async def test_all_modes_display_before_completion(self):
+    async def test_cli_and_explicit_stream(self):
         model = StreamingModel()
         async with TestServer(create_app(model=model, timeout=25, client_commands=True)) as app:
             with tempfile.TemporaryDirectory() as directory:
@@ -136,16 +134,9 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 listening = await asyncio.wait_for(server.stdout.readline(), 10)
                 port = listening.decode().strip().rsplit(":", 1)[1]
 
-                for mode, interrupt in (
-                    ("chat", False),
-                    ("rag", False),
-                    ("cmd", False),
-                    ("agent", False),
-                    ("chat", True),
-                ):
-                    with self.subTest(mode=mode, interrupt=interrupt):
-                        model.release.clear()
-                        model.fail_after_first = interrupt
+                for mode, calls in (("chat", 1), ("rag", 1), ("cmd", 2), ("agent", 2)):
+                    with self.subTest(mode=mode):
+                        model.calls.clear()
                         client = await asyncio.create_subprocess_exec(
                             str(binary.with_name("agent")),
                             "--port",
@@ -153,31 +144,29 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                             "--mode",
                             mode,
                             "--query",
-                            "测试流式输出",
+                            "测试客户端输出",
                             cwd=directory,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                         )
-                        assert client.stdout is not None
                         try:
-                            initial = await asyncio.wait_for(
-                                client.stdout.readuntil("第一段".encode()), 10
-                            )
-                            self.assertIsNone(client.returncode)
-                            self.assertNotIn("草稿".encode(), initial)
-                            self.assertNotIn("第二段".encode(), initial)
-                            model.release.set()
-                            remaining, errors = await asyncio.wait_for(client.communicate(), 10)
-                            if interrupt:
-                                self.assertNotEqual(client.returncode, 0)
-                                self.assertIn("流式回答中断", errors.decode())
-                                self.assertNotIn("第二段".encode(), remaining)
-                                continue
+                            output, errors = await asyncio.wait_for(client.communicate(), 10)
                             self.assertEqual(client.returncode, 0, errors.decode())
-                            self.assertEqual(
-                                (initial + remaining).decode().count("第一段第二段第三段"), 1
-                            )
-                            self.assertEqual((initial + remaining).decode().count("第一段"), 1)
+                            self.assertEqual(output.decode().count("第一段第二段第三段"), 1)
+                            self.assertEqual(model.calls, [False] * calls)
                         finally:
-                            model.release.set()
                             await self.stop_process(client)
+
+                async with ClientSession() as session:
+                    async with asyncio.timeout(10):
+                        async with session.post(
+                            f"http://127.0.0.1:{port}/v1/chat",
+                            json={"query": "测试显式流式输出"},
+                            headers={"Accept": "application/x-ndjson"},
+                        ) as response:
+                            self.assertEqual(response.content_type, "application/x-ndjson")
+                            first = json.loads(await response.content.readline())
+                            self.assertEqual(first["delta"], "第一段")
+                            model.release.set()
+                            remaining = [json.loads(line) async for line in response.content]
+                            self.assertEqual(remaining[-1]["text"], "第一段第二段第三段")
