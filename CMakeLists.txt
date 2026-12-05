@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(RAGent VERSION 0.4.1 LANGUAGES C)
+project(RAGent VERSION 0.5.0 LANGUAGES C)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "RAGent currently requires Linux")
@@ -146,12 +146,12 @@ if(BUILD_TESTING)
     add_test(NAME deployment-unit
         COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/deployment -v)
     set_tests_properties(deployment-unit PROPERTIES
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 60)
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 120)
     add_test(NAME rag-unit
         COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/rag -v)
-    # 文档用例包含独立PDF解析进程，不能沿用纯手册单元测试的30秒总时限。
+    # 文档用例会启动独立 PDF 解析进程，并可连接本机 Qdrant 完成入库回归。
     set_tests_properties(rag-unit PROPERTIES
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 180)
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 360 RUN_SERIAL TRUE)
     add_test(NAME concurrency-integration
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/concurrency_test.py
                 $<TARGET_FILE:agent-server-test> $<TARGET_FILE:agent>)

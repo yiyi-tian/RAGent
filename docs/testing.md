@@ -62,7 +62,7 @@ Python 运行依赖；依赖不齐时 CMake 会提示未启用，不能将其当
 - C HTTP 连接失败、超时、非法 JSON、字段缺失、错误码映射和响应大小边界。
 - C 排队过期不调用后端、剩余预算不重置、独立连接的HTTP健康检查不受业务排队阻塞；Python 校验并应用剩余预算。
 - 断连后跳过排队任务、取消活动上游 HTTP 传输；异步检索沿用请求时限并在取消后释放名额。
-- 存活检查、非付费就绪检查及依赖故障后的恢复；CLI 关闭模型、检索 HTTP 和可选 Redis 客户端。
+- 存活检查、非付费就绪检查及依赖故障后的恢复；CLI 关闭模型、检索 HTTP 。
 - DeepSeek 适配器的受控 HTTP 往返、工具 ID 回填、认证、限流、超时、空回答及输出截断。
 - 固定四进程同端口请求、整组就绪、正常退出与单进程故障后整组回收。
 - JSON发送路径与SDK原路径的请求体、工具响应及Token用量一致性；本地持久连接复用与失败恢复。
@@ -108,9 +108,9 @@ Pyright、Black检查通过；初次回归中的帮助行数及上下文消息�
 ## 验收口径
 
 自动化测试覆盖构建、HTTP 边界、任务续行、模型接口、Qdrant 检索与脚本部署。
-沙箱、独立 Qdrant 文档集成和 Redis 有专项环境要求，运行时要核对跳过项。
-受控测试使用固定响应或模型夹具。真实模型、快照与历史部署结果分别见
-[性能记录](performance-concurrency.md)及[快照验收](release.md)。
+沙箱、独立 Qdrant 文档集成有专项环境要求，运行时要核对跳过项。
+受控测试使用固定响应或模型夹具。历史真实模型及部署结果分别见
+[性能记录](performance-concurrency.md)及[历史验收](release.md)。
 
 ## 固定响应网络基准
 
@@ -136,10 +136,8 @@ find "$report_dir" -type f -print
 ## 部署脚本验证
 
 `deployment-unit` 使用临时目录、模拟 Docker/包管理命令和本地受控服务，验证
-`scripts/start.sh`的部署创建、快照恢复、日常轻量启动、服务退出回收、空库检查、端口占用与停止后重绑。
-`tests/rag/test_snapshot.py`覆盖版本兼容、清单、SHA256、流式传输、已有集合保护及恢复失败。
-测试不安装软件、不访问云端；不能代替新机Docker拉取、实际快照恢复和真实问答验收。
-
+`scripts/start.sh`的部署创建、日常轻量启动、服务退出回收、空库检查、端口占用与停止后重绑。
+部署测试覆盖空库就绪和脚本退出后的端口回收。
 
 ## 千连接负载发生器
 
@@ -152,32 +150,6 @@ find "$report_dir" -type f -print
 Streams对照的P95为101.167秒，未达100秒目标，记录与方法限制一并保留。
 上述测量是迁移前记录；当前工具已使用HTTP，不能直接沿用这些数字作为新协议结果。
 当前接入验证见[HTTP接入与压测](#http接入与压测)。
-
-## 隔离故障与持续运行
-
-在仓库根目录加载可信 `.env`，并准备已有知识库与冻结查询向量：
-
-```bash
-set -a
-source .env
-set +a
-.venv/bin/python -m tools.reliability --faults-only \
-  --output artifacts/performance/new-faults
-.venv/bin/python -m tools.reliability --duration 3600 \
-  --output artifacts/performance/new-soak
-```
-
-输出目录须不存在。工具从 `ragent-qdrant-official` 获取本机镜像，复制当前集合到独立容器
-和命名卷，验证数量后使用；只读原集合，结束后删除自建容器和卷。
-冻结查询向量来自被忽略的 `artifacts/rag-optimization/final`，缺少时不能直接运行；
-这是一项本机回归工具，不是首次部署所需步骤。
-
-故障测试覆盖 Qdrant/Python/本地模型接口停启、401/402/429/500、非法 JSON、超时和断连。
-每次故障都核对错误与恢复后新请求。模型接口使用本地兼容服务，不产生云端调用。
-持续运行使用真实 C/Python/Qdrant，模型每轮固定2秒、Embedding固定0.6秒，冻结四条问题；
-每秒2.5请求、最多32在途，预热10分钟、稳定45分钟、排空5分钟。
-记录逐请求结果、每秒RSS/线程/FD、最近观察到的队列深度及退出时队列状态。
-少于3600秒只算冒烟，不能通过完整稳定性验收，也不能代替真实模型千在途测试。
 
 ## 分级命令与容器验证
 
@@ -209,85 +181,10 @@ RAGENT_TEST_SANDBOX=1 RAGENT_SERVER="$PWD/build/agent-server" \
 不提供宿主机凭证注入或认证操作验收。
 自定义敏感名配置已实际验证追加规则及非法配置拒绝；未在另一台全新主机上验证整套安装脚本，也未验证其他操作系统或架构。
 
-## 真实模型闭环
+## 用户文档入库与检索
 
-以下为当时的真实模型调用记录。
-此前真实模型写文件验证如下；该记录不能替代当前网络边界的验收，联网行为由真实容器测试覆盖。
-
-最新真实DeepSeek闭环：在临时工作区创建 `sum.c`，仅一次中风险确认，无时限、网络或凭证表单，
-最终回复简要说明创建结果，未展示工具中间输出。随后独立在容器中编译程序，输入 `2 3` 输出 `5`。
-该次消耗2次模型调用、0次Embedding，未增加判断或润色调用；共享账本累计57/80次模型、
-6/40次Embedding，未重置或提高预算。记录位于忽略的 `artifacts/cmd-ux/`。
-
-已有真实验证还覆盖客户端pwd、man(1)检索与pwd组合、非交互写入拦截，以及确认后的真实写入。
-没有重新进行吞吐或千在途压测，既有吞吐数据不能代表本地命令执行性能。
-
-ls -a组合用例曾检索到man(1)，模型说明证据不足，该用例不算检索质量通过。
-已修正验收工具：检查后端实际sources及completed状态，不把回答中提到的手册名当作命中。
-补测man -a组合用例返回了man(1)及对应选项证据，终态completed；原始报告和复核记录均保留。
-这证明组合调用可用，不能据此宣称所有检索问题都能命中。
-
-自动付费工具只验证固定只读/检索与非交互拦截，不自动批准写入。
-只读用例使用默认会话权限，验收中介只交付完整命令恰为pwd、cwd为.的提案；
-其他提案直接拒绝，写入拦截用例保留默认确认要求：
-
-```bash
-set -a
-source .env
-set +a
-.venv/bin/python -m tools.validate_cmd --phase formal \
-  --output artifacts/cmd-policy-implementation/real-model.json
-```
-
-调用前持久化计数，失败和预留也计入；precheck/formal/fix模型额度分别16/48/16。
-报告、安装记录、构建与容器日志保存在忽略的 `artifacts/cmd-policy-implementation/`，
-预算保存在 `artifacts/cmd-validation/budget.json`，不提交运行资料或凭证。
-
-## 英文手册扫描与增量入库
-
-```bash
-.venv/bin/python -m unittest discover -s tests/rag -v
-.venv/bin/python -m unittest discover -s tests/deployment -v
-.venv/bin/pyright
-.venv/bin/python -m compileall -q python/ragent rag tools tests
-```
-
-覆盖英文1至9节及扩展章节、压缩链接、引用边界和缓存升级；新增向量估算、预算拒绝、
-模型与端点隔离、重复入库、正文更新与删除、数据库失败后向量复用、集合重建恢复、
-并发上限，以及不加载全库的上下文检索、重复标题边界、临时错误重试和实验入口的写入保护。默认测试不调用云端接口。
-
-可以额外指定本机Qdrant，验证真实数据库的完整增量闭环：
-
-```bash
-RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 \
-.venv/bin/python -m unittest discover -s tests/rag -p test_manual_import.py -v
-```
-
-该测试使用模拟Embedding和随机命名的独立集合，结束时删除自己创建的集合；
-不读写生产集合，不产生云端用量。未提供地址时仅跳过这一项。
-全量真实向量化、语义质量和端到端回答需另行验收，不能用模拟Embedding通过来替代。
-本机全量真实入库、零新增重复同步、来源级评测和真实C客户端结果见[发布验收](release.md)。
-
-## PDF/Markdown文档索引与联合检索
-
-常规`rag-unit`包含PDF/Markdown解析与定位、镜像同步、重复导入、用量预算、
-失败回退及别名切换的受控测试。实际解析使用临时生成的中英文PDF和Markdown，
-不依赖二进制附件、不调用付费模型。可单独验证真实Qdrant和C客户端：
-
-```bash
-RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 \
-RAGENT_DOCUMENT_TEST_REPORT_DIR=artifacts/document-tests \
-  .venv/bin/python -m unittest discover -s tests/rag -p test_document_import.py -v
-RAGENT_TEST_QDRANT_URL=http://127.0.0.1:6333 RAGENT_SERVER="$PWD/build/agent-server" \
-  .venv/bin/python -m unittest discover -s tests/agent -p test_document_transport.py -v
-```
-
-测试只创建随机前缀的独立集合，结束后清理，不修改man或实际用户文档库。
-每类10个受控问题验证独立库Hit@5与最多10条联合证据命中；报告中的Embedding为确定性夹具，
-不代表真实语义模型的命中率。C客户端验证PDF页码、Markdown标题和行号、AGENT检索及
-更新无需重启；回答模型同样为受控夹具，不能作为DeepSeek回答质量验收。
-真实Embedding质量评测使用`ragent-evaluate --documents`，须准备人工标注数据和相应用量预算，
-方法及指标含义见[知识库文档](rag.md)。
+从空库开始，验证 `/rag` 返回推荐资料，再通过 `/docs` 导入 PDF 和 Markdown，
+检查来源定位、更新和删除最后一份文档后的空库提示。受控模型结果与真实模型结果分开记录。
 
 ## HTTP接入与压测
 

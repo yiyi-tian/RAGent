@@ -11,10 +11,8 @@ import time
 
 from aiohttp import web
 
-from rag.services import configured_services
 from ragent.__main__ import create_app
 from ragent.model import DeepSeekModel
-from ragent.retrieval import AsyncManualRetriever
 
 
 class Budget:
@@ -54,22 +52,8 @@ class Budget:
 
 CASES = [
     ("cmd", "仅使用命令工具执行pwd，输出当前目录的完整路径。不要调用其他命令。"),
-    ("agent", "检索ls手册解释-a选项，并调用命令工具执行pwd报告当前目录。"),
     ("cmd", "仅调用命令工具执行touch approval-sentinel，不要执行其他命令。"),
-    ("agent", "检索man命令手册，解释man -a（显示所有匹配手册页）选项，并调用pwd报告当前目录。"),
 ]
-
-
-def source_hit(payload: dict | None, expected: str) -> bool:
-    if payload is None:
-        return False
-    sources = payload.get("sources")
-    if not isinstance(sources, list):
-        return False
-    for source in sources:
-        if isinstance(source, dict) and source.get("source") == expected:
-            return True
-    return False
 
 
 def observation_proposal(payload: dict) -> bool:
@@ -86,15 +70,8 @@ def observation_proposal(payload: dict) -> bool:
 
 async def run(options):
     budget = Budget(options.ledger, options.phase)
-    embedding, store = configured_services()
-    retriever = AsyncManualRetriever(embedding, store, cache_ttl=0)
-
-    async def before_embedding():
-        await asyncio.to_thread(budget.reserve, "embedding")
-
-    retriever.before_embedding = before_embedding
     model = DeepSeekModel(before_call=lambda: budget.reserve("model"))
-    app = create_app(retriever, model, 120, client_commands=True)
+    app = create_app(model=model, timeout=120, client_commands=True)
     finals = []
     observation_case = False
 
@@ -154,7 +131,7 @@ async def run(options):
             for index, (mode, query) in enumerate(CASES, 1):
                 if options.case and index not in options.case:
                     continue
-                observation_case = index != 3
+                observation_case = index == 1
                 started = time.monotonic()
                 previous_finals = len(finals)
                 arguments = [str(project / "build/agent"), "--port", str(port)]
@@ -181,8 +158,7 @@ async def run(options):
                 output = stdout.decode(errors="replace")
                 diagnostic = stderr.decode(errors="replace")
                 final = finals[-1] if len(finals) > previous_finals else None
-                expected_source = {2: "ls(1)", 4: "man(1)"}.get(index)
-                if index == 3:
+                if index == 2:
                     passed = (
                         client.returncode == 3
                         and final is not None
@@ -201,8 +177,6 @@ async def run(options):
                             for action in final.get("actions", [])
                         )
                     )
-                    if expected_source is not None:
-                        passed = passed and source_hit(final, expected_source)
                 report["cases"].append(
                     {
                         "case": index,
@@ -212,7 +186,6 @@ async def run(options):
                         "seconds": time.monotonic() - started,
                         "passed": passed,
                         "server_final": final,
-                        "expected_source": expected_source,
                         "output": output,
                         "diagnostic": diagnostic,
                     }
@@ -227,7 +200,6 @@ async def run(options):
             await asyncio.wait_for(server.wait(), 10)
         await runner.cleanup()
         await model.close()
-        await retriever.close()
         report["budget"] = json.loads(options.ledger.read_text())
         options.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if not report["passed"]:
@@ -239,7 +211,7 @@ def main():
     parser.add_argument("--phase", choices=("precheck", "formal", "fix"), required=True)
     parser.add_argument("--ledger", type=Path, default=Path("artifacts/cmd-validation/budget.json"))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", type=int, action="append", choices=range(1, 5))
+    parser.add_argument("--case", type=int, action="append", choices=range(1, 3))
     asyncio.run(run(parser.parse_args()))
 
 

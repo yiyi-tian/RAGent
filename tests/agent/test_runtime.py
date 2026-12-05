@@ -7,32 +7,14 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from rag.runtime import REQUEST_STATE, RequestExpired, RequestState, remaining_timeout
-from rag.services import Embedding, Qdrant, ServiceError, request_json
+from rag.services import Embedding, ServiceError, request_json
 from ragent.__main__ import create_app
 from ragent.agent import answer
-from ragent.retrieval import AsyncManualRetriever
+from ragent.retrieval import AsyncDocumentRetriever
+from rag.document_store import DocumentStore
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ready_rejects_wrong_dimension_before_first_query(self):
-        store = Qdrant(
-            "http://127.0.0.1:6333", "fixture", "text-embedding-v4", "https://embedding.example"
-        )
-        vectors = {"size": 512, "distance": "Cosine"}
-        metadata = {
-            "ragent_embedding_model": store.model,
-            "ragent_embedding_endpoint_sha256": store.embedding_identity,
-        }
-        info = {"result": {"config": {"params": {"vectors": vectors}, "metadata": metadata}}}
-        with patch.object(store, "_call", return_value=info):
-            with self.assertRaises(ServiceError):
-                store.check_ready()
-            vectors["size"] = 1024
-            store.check_ready()
-            metadata["ragent_embedding_model"] = "other-model"
-            with self.assertRaises(ServiceError):
-                store.check_ready()
-
     async def test_deadline_and_cancel_before_http(self):
         state = RequestState(time.monotonic() + 0.05)
         token = REQUEST_STATE.set(state)
@@ -57,16 +39,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return [1.0]
 
-        retrieve = AsyncManualRetriever(
+        retrieve = AsyncDocumentRetriever(
             Embedding(address, "fixture", "fixture"),
-            Qdrant(address, "manual", "fixture", address),
+            DocumentStore(address, "fixture", "fixture", address),
             workers=1,
-            cache_ttl=0,
-            embed_query=embed,
         )
         self.addAsyncCleanup(retrieve.close)
         transport = await retrieve.start()
-        with patch.object(transport, "search_manual", new=AsyncMock()) as search:
+        current = (retrieve.documents, {})
+        with (
+            patch.object(transport, "current", new=AsyncMock(return_value=current)),
+            patch.object(transport, "embed", side_effect=embed),
+            patch.object(transport, "search_documents", new=AsyncMock()) as search,
+        ):
             task = asyncio.create_task(answer("问题", "rag", retriever=retrieve, timeout=2))
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -79,6 +64,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+    async def test_empty_rag_reply_skips_model(self):
+        from rag.search import EMPTY_KNOWLEDGE
+
+        retriever = AsyncMock(return_value={"text": EMPTY_KNOWLEDGE, "sources": [], "empty": True})
+        model = AsyncMock()
+        result = await answer("如何列出隐藏文件？", "rag", model=model, retriever=retriever)
+        self.assertEqual(result["text"], EMPTY_KNOWLEDGE)
+        model.ainvoke.assert_not_awaited()
 
     async def test_health_stays_live_and_readiness_recovers(self):
         class Dependency:

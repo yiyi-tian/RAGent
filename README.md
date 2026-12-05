@@ -1,8 +1,8 @@
 # RAGent
 
 面向 Linux 系统编程课程的命令行 Agent。C17 客户端通过 HTTP 连接 C 服务，Python
-Agent 调用 DeepSeek、检索 Qdrant 知识库，并提出由客户端审核和执行的命令。知识库支持
-英文 Linux 手册和文本型 PDF／Markdown。客户端启动目录就是命令工作区。
+Agent 调用 DeepSeek、检索用户导入到 Qdrant 的资料，并提出由客户端审核和执行的命令。知识库支持
+文本型 PDF／Markdown。客户端启动目录就是命令工作区。
 
 ## 首次部署
 
@@ -16,8 +16,7 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
    test -f .env || cp .env.example .env
    ```
 
-2. 部署服务端。脚本安装依赖并构建，使用官方 Qdrant 恢复预构建的英文手册快照，然后启动
-   C 服务和 Python Agent。看到「服务已就绪」后保持此终端运行。
+2. 部署服务端。脚本安装依赖并构建，准备本机 Qdrant，然后启动 C 服务和 Python Agent。看到「服务已就绪」后保持此终端运行。
 
    ```bash
    bash scripts/start.sh --deploy
@@ -38,7 +37,8 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
    ragent
    ```
 
-快照地址、离线恢复和升级步骤见[知识库维护](docs/rag.md#快照部署与维护)。
+首次部署没有预置资料。下载或准备文档后，用 `/docs import ./文件名.pdf` 导入。
+推荐资料、入库命令和升级步骤见[知识库维护](docs/rag.md)。
 
 ## 日常启动与更新
 
@@ -70,4 +70,4 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
 - [开发计划](docs/development-plan.md) · [模块接口](docs/module-interfaces.md) · [HTTP 协议](docs/protocol.md)
 - [命令与隔离](docs/command-policy.md) · [知识库管理](docs/rag.md)
 - [验证说明](docs/testing.md) · [并发配置](docs/performance-concurrency.md) · [三机压测](docs/three-node-test/测试主机部署.md)
-- [快照及历史验收](docs/release.md) · [工具说明](tools/README.md) · [编码约定](AGENTS.md)
+- [历史版本验收](docs/release.md) · [工具说明](tools/README.md) · [编码约定](AGENTS.md)

@@ -8,9 +8,8 @@ import sqlite3
 import sys
 
 from .document_import import preview, synchronize
-from .document_store import configured_document_store
 from .documents import scan_documents
-from .manual_import import VectorCache, import_lock
+from .vector_cache import VectorCache, import_lock
 from .services import ServiceError, configured_services
 
 
@@ -32,8 +31,7 @@ def main():
         parser.error("字符预算不能为负数")
     previous_umask = os.umask(0o077)
     try:
-        embedding, manual = configured_services()
-        store = configured_document_store(embedding, manual)
+        embedding, store = configured_services()
         lock_directory = (
             Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ragent/document-locks"
         )

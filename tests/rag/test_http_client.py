@@ -126,33 +126,3 @@ class HttpClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class QdrantBatchTests(unittest.TestCase):
-    def test_collection_identity_is_verified_once(self):
-        store = Qdrant("http://127.0.0.1:6333", "manual", "model", "https://example.com")
-        info = {
-            "result": {
-                "config": {
-                    "params": {"vectors": {"size": 2, "distance": "Cosine"}},
-                    "metadata": {
-                        "ragent_embedding_model": "model",
-                        "ragent_embedding_endpoint_sha256": store.embedding_identity,
-                    },
-                }
-            }
-        }
-        store._call = Mock(return_value=info)
-        store.ensure_collection(2)
-        store.ensure_collection(2)
-        store._call.assert_called_once_with("GET", allow_missing=True)
-        with self.assertRaises(ServiceError):
-            store.ensure_collection(3)
-
-    def test_batch_rejects_missing_or_malformed_results(self):
-        store = Qdrant("http://127.0.0.1:6333", "manual", "model", "https://example.com")
-        for response in (None, {}, {"result": []}, {"result": [{"points": []}, {}]}):
-            with self.subTest(response=response):
-                store._call = Mock(return_value=response)
-                with self.assertRaisesRegex(ServiceError, "批量检索响应格式错误"):
-                    store.search_multigrain([1.0], 20)

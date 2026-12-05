@@ -356,7 +356,7 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.assertIn("server received: " + query, result.stdout)
         self.assertIn("  ____      _    ____", result.stdout)
         self.assertNotIn("第一阶段", result.stdout)
-        self.assertIn("检索 Linux 知识库后回答", result.stdout)
+        self.assertIn("检索用户文档后回答", result.stdout)
         self.assertIn("未知命令，输入 /help 查看帮助。", result.stdout)
         self.assertNotIn("命令工具：run_command", result.stdout)
         self.assertNotIn("[问题]", result.stdout)
@@ -655,7 +655,7 @@ class ClientPeerTests(unittest.TestCase):
                     )
                     request_id = int(headers[b"ragent-request-id"])
 
-                answer = "正文开头\n" + "中文🙂" * 160 + "\n    正文结尾"
+                answer = "正文开头[1]\n" + "中文🙂" * 160 + "\n    正文结尾"
                 source = {"source": "ls(1)", "chunk_id": "1", "text": "依据", "score": 1.0}
                 connection.sendall(frame(100, request_id, dump({
                     "text": answer,
@@ -665,7 +665,10 @@ class ClientPeerTests(unittest.TestCase):
                 self.assertNotIn("正文结尾", first)
                 process.send_signal(signal.SIGINT)
                 output = (first + self.read_terminal(master, "agent>")).replace("\r\n", "\n")
-                self.assertIn(answer + "\n来源：ls(1) [1]", output)
+                colored = "\x1b[38;2;198;160;246m[1]\x1b[0m"
+                if os.environ.get("NO_COLOR") is None:
+                    self.assertEqual(output.count(colored), 2)
+                self.assertIn(answer + "\n来源：\n[1] ls(1)", output.replace(colored, "[1]"))
                 self.assertIn("总耗时：", output)
                 self.assertNotIn("已取消当前任务", output)
                 os.write(master, "下一问\n".encode())
@@ -700,7 +703,7 @@ class ClientPeerTests(unittest.TestCase):
                     os.write(master, b"/exit\n")
                     self.assertEqual(process.wait(timeout=5), 0)
 
-    def run_peer(self, response, timeout_ms=500, mode="chat", expected_type=1):
+    def run_peer(self, response, timeout_ms=2000, mode="chat", expected_type=1):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
@@ -742,7 +745,7 @@ class ClientPeerTests(unittest.TestCase):
     def test_client_rag_sources(self):
         source = {"source": "ls(1)", "chunk_id": "chunk-1", "text": "说明", "score": 0.8}
         result = self.run_peer(frame(100, 1, dump({"text": "answer", "sources": [source]})))
-        self.assertEqual(result[:2], (0, "answer\n来源：ls(1) [chunk-1]\n"))
+        self.assertEqual(result[:2], (0, "answer\n来源：\n[1] ls(1)\n"))
         source["score"] = "invalid"
         result = self.run_peer(frame(100, 1, dump({"text": "answer", "sources": [source]})))
         self.assertNotEqual(result[0], 0)

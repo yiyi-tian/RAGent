@@ -19,7 +19,6 @@ import urllib.parse
 import urllib.request
 import httpx2
 
-from .context import ManualContext
 from .runtime import RequestExpired, remaining_timeout
 
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -337,17 +336,11 @@ class Embedding:
 
 class Qdrant:
     def __init__(
-        self, base_url, collection, model, embedding_url, timeout: float = 20, strategy="vector"
+        self, base_url, collection, model, embedding_url, timeout: float = 20
     ):
         self.base_url = _url(base_url, "Qdrant 地址")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", collection):
             raise ValueError("集合名称格式错误")
-        if strategy not in ("vector", "context"):
-            raise ValueError("检索策略必须为 vector 或 context")
-        self.retrieval_strategy = strategy
-        self.search_index: ManualContext | None = None
-        self.lazy_context = False
-        self.index_lock = threading.Lock()
         self.verified_collection = None
         self.url = self.base_url + "/collections/" + collection
         self.model = model
@@ -425,73 +418,6 @@ class Qdrant:
         except (KeyError, TypeError, AttributeError) as error:
             raise ServiceError("Qdrant 集合缺少可信的模型或维度信息") from error
 
-    def check_ready(self):
-        self.validate_ready(self._call("GET", timeout=2))
-
-    def validate_ready(self, info):
-        try:
-            dimension = info["result"]["config"]["params"]["vectors"]["size"]
-        except (KeyError, TypeError) as error:
-            raise ServiceError("集合未返回有效的向量配置") from error
-        expected = dimension if self.verified_collection is None else self.verified_collection[-1]
-        if self.model == "text-embedding-v4":
-            expected = 1024
-        self._validate_collection(info, expected)
-        metadata = info["result"]["config"].get("metadata", {})
-        if (
-            metadata.get("ragent_manual_scope")
-            and metadata.get("ragent_manual_complete") is not True
-        ):
-            raise ServiceError("英文手册集合尚未完成同步")
-        if (
-            self.retrieval_strategy == "context"
-            and not self.lazy_context
-            and self.search_index is None
-        ):
-            raise ServiceError("检索索引尚未加载")
-
-    def verify_sources(self, chunks):
-        by_id = {chunk["chunk_id"]: chunk for chunk in chunks}
-        expected = {}
-        for chunk in chunks:
-            expected.setdefault(chunk["source"], set()).add(chunk["chunk_id"])
-        for source, ids in expected.items():
-            offset = None
-            while True:
-                request = {
-                    "filter": {"must": [{"key": "source", "match": {"value": source}}]},
-                    "limit": 128,
-                    "with_payload": True,
-                    "with_vector": False,
-                }
-                if offset is not None:
-                    request["offset"] = offset
-                result = self._call("POST", "/points/scroll", request)
-                if result is None:
-                    raise ServiceError("Qdrant 未返回来源检查结果")
-                try:
-                    page = result["result"]
-                    existing_ids = {str(point["id"]) for point in page["points"]}
-                    next_offset = page["next_page_offset"]
-                except (KeyError, TypeError) as error:
-                    raise ServiceError("Qdrant 来源检查响应格式错误") from error
-                if not existing_ids.issubset(ids):
-                    raise ServiceError(f"{source} 手册内容或版本已变化，请使用新集合")
-                for point in page["points"]:
-                    try:
-                        actual = point["payload"]
-                        wanted = by_id[str(point["id"])]
-                        keys = ("language", "package", "package_version", "license_file")
-                        if any(actual.get(key) != wanted.get(key) for key in keys):
-                            raise ServiceError(f"{source} 来源版本已变化，请使用新集合")
-                    except (KeyError, TypeError, AttributeError) as error:
-                        raise ServiceError("Qdrant 来源元数据格式错误") from error
-                if next_offset is None:
-                    break
-                if next_offset == offset:
-                    raise ServiceError("Qdrant 来源检查分页异常")
-                offset = next_offset
-
     def upsert(self, chunks, vectors):
         points = [
             {"id": chunk["chunk_id"], "vector": vector, "payload": chunk}
@@ -506,129 +432,7 @@ class Qdrant:
             not isinstance(payload.get(key), str) for key in ("source", "chunk_id", "text")
         ):
             raise ValueError
-        if payload.get("chunking_version") in ("paragraph-v2", "entry-v3"):
-            start, end = payload.get("start"), payload.get("end")
-            body, digest = payload.get("body"), payload.get("document_sha256")
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or start < 0
-                or end <= start
-                or not isinstance(body, str)
-                or len(body) != end - start
-                or not isinstance(payload.get("section"), str)
-                or not isinstance(digest, str)
-                or re.fullmatch(r"[a-f0-9]{64}", digest) is None
-            ):
-                raise ValueError
-        if payload.get("chunking_version") == "entry-v3":
-            left, right = payload.get("entry_start"), payload.get("entry_end")
-            if (
-                type(left) is not int
-                or type(right) is not int
-                or not 0 <= left <= payload["start"] < payload["end"] <= right
-                or not isinstance(payload.get("entry"), str)
-                or not payload["entry"].strip()
-            ):
-                raise ValueError
-        for key in ("previous_chunk_id", "next_chunk_id", "parent_chunk_id", "entry_head_chunk_id"):
-            if key in payload and (not isinstance(payload[key], str) or not payload[key]):
-                raise ValueError
         return payload
-
-    def prepare_search(self):
-        if (
-            self.retrieval_strategy != "context"
-            or self.search_index is not None
-            or self.lazy_context
-        ):
-            return
-        with self.index_lock:
-            if self.search_index is not None or self.lazy_context:
-                return
-            info = self._call("GET")
-            try:
-                dimension = info["result"]["config"]["params"]["vectors"]["size"]
-            except (KeyError, TypeError) as error:
-                raise ServiceError("Qdrant 索引缺少向量配置") from error
-            self.ensure_collection(dimension)
-            metadata = info["result"]["config"].get("metadata", {})
-            if metadata.get("ragent_manual_scope"):
-                if metadata.get("ragent_manual_complete") is not True:
-                    raise ServiceError("英文手册集合尚未完成同步")
-                self.lazy_context = True
-                return
-            chunks = []
-            offset = None
-            while True:
-                request = {"limit": 128, "with_payload": True, "with_vector": False}
-                if offset is not None:
-                    request["offset"] = offset
-                response = self._call("POST", "/points/scroll", request)
-                try:
-                    page = response["result"]
-                    for point in page["points"]:
-                        chunks.append(self._point_payload(point))
-                    next_offset = page["next_page_offset"]
-                except (KeyError, TypeError, ValueError) as error:
-                    raise ServiceError("Qdrant 索引载荷格式错误") from error
-                if next_offset is None:
-                    break
-                if next_offset == offset:
-                    raise ServiceError("Qdrant 索引分页异常")
-                offset = next_offset
-            self.search_index = ManualContext(chunks)
-
-    def search_context(self, vector, limit):
-        """全量库按命中关联取上下文；每次最多读取两层关联，不持有全库正文。"""
-        coarse, fine = self.search_multigrain(vector, max(20, limit))
-        chunks = {chunk["chunk_id"]: chunk for chunk in coarse + fine}
-        frontier = list(chunks.values())
-        for _ in range(2):
-            expected = self.context_targets(frontier, chunks)
-            if not expected:
-                break
-            response = self._call(
-                "POST",
-                "/points",
-                {"ids": list(expected), "with_payload": True, "with_vector": False},
-            )
-            frontier = self.merge_context(response, expected, chunks)
-        index = ManualContext(list(chunks.values()))
-        # 扩库后细粒度首条也可能没有粗粒度候选，不能被半权重压出最终证据。
-        return index.select_multigrain(coarse, fine, limit, fine_weight=1.5)
-
-    @staticmethod
-    def context_targets(frontier, chunks):
-        expected = {}
-        for chunk in frontier:
-            keys = ["parent_chunk_id", "entry_head_chunk_id"]
-            if chunk["chunking_version"] == "paragraph-v2":
-                keys.extend(("previous_chunk_id", "next_chunk_id"))
-            for key in keys:
-                identity = chunk.get(key)
-                if identity is not None and identity not in chunks:
-                    expected[identity] = (chunk["source"], chunk["document_sha256"])
-        return expected
-
-    def merge_context(self, response, expected, chunks):
-        frontier = []
-        try:
-            for point in response["result"]:
-                payload = self._point_payload(point)
-                identity = str(point["id"])
-                if payload["chunk_id"] != identity or expected[identity] != (
-                    payload["source"],
-                    payload["document_sha256"],
-                ):
-                    raise ValueError
-                chunks[identity] = payload
-                frontier.append(payload)
-            if any(identity not in chunks for identity in expected):
-                raise ValueError
-        except (KeyError, TypeError, ValueError) as error:
-            raise ServiceError("Qdrant关联上下文缺失或跨越正文边界") from error
-        return frontier
 
     def search(self, vector, limit, chunking_version=None):
         result = self._call(
@@ -653,46 +457,12 @@ class Qdrant:
         except (KeyError, TypeError, ValueError) as error:
             raise ServiceError("Qdrant 检索响应格式错误") from error
 
-    def search_multigrain(self, vector, limit):
-        response = self._call("POST", "/points/query/batch", self.batch_request(vector, limit))
-        return self.parse_batch(response)
-
-    def batch_request(self, vector, limit):
-        searches = []
-        for version in ("paragraph-v2", "entry-v3"):
-            searches.append(
-                {
-                    "query": vector,
-                    "limit": limit,
-                    # 正文已在启动时校验并加载，在线仅需实时命中ID和分数。
-                    "with_payload": self.search_index is None,
-                    "filter": {"must": [{"key": "chunking_version", "match": {"value": version}}]},
-                }
-            )
-        return {"searches": searches}
-
-    def parse_batch(self, response):
-        index = self.search_index
-        try:
-            result = response["result"]
-            if not isinstance(result, list) or len(result) != 2:
-                raise ValueError
-            return (
-                self._matches(result[0]["points"], index),
-                self._matches(result[1]["points"], index),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise ServiceError("Qdrant 批量检索响应格式错误") from error
-
-    def _matches(self, points, index: ManualContext | None = None):
+    def _matches(self, points):
         if not isinstance(points, list):
             raise ValueError
         matches = []
         for point in points:
-            if index is not None:
-                payload = index.chunks[str(point["id"])]
-            else:
-                payload = self._point_payload(point)
+            payload = self._point_payload(point)
             score = point["score"]
             if type(score) not in (int, float) or not math.isfinite(score):
                 raise ValueError
@@ -706,11 +476,12 @@ def configured_services():
     model = os.environ.get("RAGENT_EMBEDDING_MODEL", "text-embedding-v4")
     key = os.environ.get("RAGENT_EMBEDDING_API_KEY", "")
     embedding = Embedding(base_url, model, key)
-    store = Qdrant(
+    from .document_store import DocumentStore, document_collection
+
+    store = DocumentStore(
         os.environ.get("RAGENT_QDRANT_URL", "http://127.0.0.1:6333"),
-        os.environ.get("RAGENT_QDRANT_COLLECTION", "linux_manual_en_v1"),
+        document_collection(),
         model,
         base_url,
-        strategy=os.environ.get("RAGENT_RETRIEVAL_STRATEGY", "context"),
     )
     return embedding, store

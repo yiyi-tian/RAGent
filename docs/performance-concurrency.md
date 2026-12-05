@@ -27,26 +27,6 @@ C 上游由独立 I/O 线程通过 libcurl multi 驱动，`worker_threads` 为�
 4 个 Python 工作进程由 forkserver 预加载依赖后派生，分别初始化各自的模型与检索客户端。
 模型和检索并发按整组总量分配。四个进程全部就绪后接收请求。
 
-## 三节点共享检索缓存
-
-每个 Agent 进程最多缓存 128 条手册检索结果，默认有效期 60 秒。需要跨节点复用时，在各节点的
-`.env` 使用同一个 Redis 地址和同一手册索引版本。
-
-```dotenv
-RAGENT_RETRIEVAL_REDIS_URL=redis://cache.internal:6379/0
-RAGENT_RETRIEVAL_REDIS_INDEX_VERSION=abf6fe3886cc3f35733a3ff6ad8ed112b14347e9be4279f2a7c21a7643ad5f88
-RAGENT_RETRIEVAL_CACHE_TTL_SECONDS=60
-```
-
-部署方提供 Redis。跨主机加密传输可使用 `rediss://`。上例索引版本是官方快照的 SHA-256，
-应使用所部署快照在发布清单中记录的值。自建库在三节点发布同一份索引时使用共同的发布标识。
-升级手册索引时更新版本并重启 Agent，旧记录由 Redis 到期清除。节点应使用相同的 Embedding
-模型与端点标识才会共享记录。Redis 地址留空仅使用进程内缓存，有效期设为 0 关闭两层。
-
-进程内未命中时读取 Redis，单次读写最多等待 100 ms。故障会回退至正常检索。共享的仅是
-查询向量和手册证据，用户文档仍按当前别名检索，回答仍按请求生成。
-检索观测记录 `retrieval_redis_hit`、`retrieval_redis_miss` 和 `retrieval_redis_error`。
-
 ## 测量口径
 
 - 正常负载：每轮200请求，最多32在途，完成一个再补一个；衡量日常响应速度。
@@ -132,52 +112,7 @@ RAG/AGENT P95为2.830/4.832秒；后段与预热后RSS中位数相比，C增长1
 Python增长204 KiB，排空后队列为0。这些为当时单进程版本的本地验证，
 不代表当前四进程的长测或真实云端容量。运行方式见[验证说明](testing.md)。
 
-## 数据与工具保留
-
-常用回归测试保留在`tests/`，可重复使用的测量工具保留在`tools/`，用途见
-[工具说明](../tools/README.md)。原始响应、向量、预算账本、逐轮实验和日志保留在
-本机被忽略的`artifacts/`，不随仓库分发，其他成员不能直接访问这些路径。
-知识库当前方案与质量结果统一见[发布验收](release.md#数据与检索)。
-
-真实模型报告为`artifacts/performance/capacity-v7-normal-{1,2,3}.json`、
-`capacity-v7-real-1000.json`和`capacity-v7-final-source.json`；网络报告为
-`full-final-network-{1,2,3}-ping.json`及对应`-cold/report.json`。
-本轮容量预算账本`full-capacity-budget.json`保留累计预留8575次模型、7292次Embedding，
-包含未使用预留，不等于供应商实际费用；停止优化后不清零、不退回、不再扩大预算。
-
 ## 复测
 
-构建时保持 `BUILD_TESTING=ON`（默认开启），生成 `build/socket-probe`；CTest中的
-`native-probe-unit` 验证半包、递增ID、错误ID、非法JSON、提前断开和多线程样本汇总。
-
-```bash
-cmake --build build -j4
-.venv/bin/python -m tools.connection_scale --client-io native \
-  --output artifacts/performance/new-ping.json
-set -a
-source .env
-set +a
-.venv/bin/python -m tools.controlled_scale --counts 1100 --client-io native \
-  --output artifacts/performance/new-cold
-.venv/bin/python -m tools.controlled_scale --counts 1000 --client-io native \
-  --output artifacts/performance/new-controlled
-```
-
-过载工具输出目录须不存在。连接复用对照使用 `--preconnect --client-io stream`，
-不要拿它替代冷连接测试。受控工具不会访问云端模型；Qdrant须可用。
-
-下列命令会产生真实模型和 Embedding 用量。
-新任务需设置明确预算并使用独立输出；同一轮继续运行必须沿用原预算账本，不得重置：
-
-```bash
-.venv/bin/python -m tools.benchmark_agent --target --mode mixed --clients 32 --count 200 \
-  --model-budget 300 --embedding-budget 300 \
-  --budget-ledger artifacts/performance/new-round-budget.json \
-  --output artifacts/performance/new-round.json
-```
-
-连续三次失败，或至少20次完成后失败率超过5%，停止发出剩余请求；记录NOT_SENT和
-BUDGET_STOP，不视为成功。报告区分检索名额等待、检索执行、模型等待与执行；固定到达
-速率使用 `--arrival-rate`，延迟计入客户端等待发出的时间。
-
-原生联网与低强度思考组合的端到端吞吐尚未测量；模型参数不同的测量不能作为当前组合的验收结果。
+固定响应的 HTTP 压测见[验收说明](testing.md#http接入与压测)，真实模型对照见[三机部署](three-node-test/测试主机部署.md)。
+以上历史数据由对应版本测得。

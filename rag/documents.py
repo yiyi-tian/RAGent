@@ -1,5 +1,7 @@
 """将PDF和Markdown解析为带定位信息的文本块；不执行或下载文档内容。"""
 
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 import hashlib
 from importlib.metadata import version
 import json
@@ -9,6 +11,8 @@ import resource
 import stat
 import subprocess
 import sys
+import threading
+import time
 import uuid
 
 VERSION = "document-v1"
@@ -42,18 +46,22 @@ def split_text(text: str, prefix: str = "", overlap: int = 100, suffix: str = ""
     return pieces
 
 
-def parse_pdf(raw: bytes) -> tuple[list[dict], list[str]]:
+def parse_pdf(
+    raw: bytes, *, progress: Callable[[str], None] | None = None
+) -> tuple[list[dict], list[str]]:
     from io import BytesIO
     from pypdf import PdfReader
 
     reader = PdfReader(BytesIO(raw))
     if reader.is_encrypted:
         raise ValueError("暂不支持加密PDF")
-    if len(reader.pages) > 1000:
+    page_count = len(reader.pages)
+    if page_count > 1000:
         raise ValueError("PDF超过1000页")
     chunks = []
     warnings = []
     total = 0
+    last_progress = time.monotonic()
     for number, page in enumerate(reader.pages, 1):
         text = (page.extract_text() or "").replace("\x00", "").strip()
         total += len(text.encode())
@@ -61,9 +69,13 @@ def parse_pdf(raw: bytes) -> tuple[list[dict], list[str]]:
             raise ValueError("提取正文超过16 MiB")
         if not text:
             warnings.append(f"第{number}页无可提取文字，图像内容未入库")
-            continue
-        for piece in split_text(text):
-            chunks.append({"text": piece, "page": number})
+        else:
+            for piece in split_text(text):
+                chunks.append({"text": piece, "page": number})
+        if progress is not None and (number == page_count or time.monotonic() - last_progress >= 2):
+            percent = number * 100 // page_count
+            progress(f"PDF 解析 {percent}%（{number}/{page_count} 页）")
+            last_progress = time.monotonic()
     if not chunks:
         raise ValueError("PDF无可提取文字，扫描件需要OCR；本次未入库")
     return chunks, warnings
@@ -188,20 +200,47 @@ def parse_markdown(raw: bytes) -> tuple[list[dict], list[str]]:
     return merge_paragraphs(chunks), []
 
 
-def parse_isolated(raw: bytes, suffix: str) -> tuple[list[dict], list[str]]:
+@contextmanager
+def progress_pipe(update: Callable[[str], None]):
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, encoding="utf-8") as reader:
+        def forward() -> None:
+            for line in reader:
+                update(line.rstrip("\n"))
+
+        worker = threading.Thread(target=forward)
+        worker.start()
+        try:
+            yield write_fd
+        finally:
+            os.close(write_fd)
+            worker.join()
+
+
+def parse_isolated(
+    raw: bytes, suffix: str, *, progress: Callable[[str], None] | None = None
+) -> tuple[list[dict], list[str]]:
+    arguments = [sys.executable, "-m", "rag.documents", suffix]
+    # 页数经独立管道返回，保持 JSON 和解析器诊断的边界。
+    channel = progress_pipe(progress) if progress is not None and suffix == ".pdf" else nullcontext()
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "rag.documents", suffix],
-            cwd=Path(__file__).resolve().parent.parent,
-            input=raw,
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
+        with channel as progress_fd:
+            descriptors = () if progress_fd is None else (progress_fd,)
+            if descriptors:
+                arguments.append(str(descriptors[0]))
+            result = subprocess.run(
+                arguments,
+                cwd=Path(__file__).resolve().parent.parent,
+                input=raw,
+                capture_output=True,
+                pass_fds=descriptors,
+                timeout=120,
+                check=False,
+            )
     except subprocess.TimeoutExpired as error:
         raise ValueError("文档解析超过120秒") from error
     if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip()[-1000:]
+        detail = (result.stderr or b"").decode(errors="replace").strip()[-1000:]
         raise ValueError(f"解析进程失败（退出码{result.returncode}）：{detail}")
     data = json.loads(result.stdout)
     if "error" in data:
@@ -209,7 +248,9 @@ def parse_isolated(raw: bytes, suffix: str) -> tuple[list[dict], list[str]]:
     return data["chunks"], data["warnings"]
 
 
-def load_document(path: Path, relative: str, cache) -> dict:
+def load_document(
+    path: Path, relative: str, cache, *, progress: Callable[[str], None] | None = None
+) -> dict:
     if path.suffix.lower() not in SUFFIXES:
         raise ValueError("仅支持 PDF 和 Markdown")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -229,7 +270,7 @@ def load_document(path: Path, relative: str, cache) -> dict:
     key = hashlib.sha256((relative + revision).encode()).hexdigest()
     chunks = cache.get(key)
     if chunks is None:
-        parsed, notes = parse_isolated(raw, path.suffix.lower())
+        parsed, notes = parse_isolated(raw, path.suffix.lower(), progress=progress)
         chunks = []
         for index, part in enumerate(parsed):
             location = (
@@ -258,7 +299,7 @@ def load_document(path: Path, relative: str, cache) -> dict:
     return {"revision": revision, "chunks": chunks}
 
 
-def scan_documents(root: Path, cache) -> dict:
+def scan_documents(root: Path, cache, *, progress: Callable[[str], None] | None = None) -> dict:
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("--root必须是已存在的目录")
@@ -285,7 +326,7 @@ def scan_documents(root: Path, cache) -> dict:
                 continue
             relative = path.relative_to(root).as_posix()
             try:
-                document = load_document(path, relative, cache)
+                document = load_document(path, relative, cache, progress=progress)
                 documents[relative] = document
                 for note in document["chunks"][0]["warnings"]:
                     warnings.append({"source": relative, "message": note})
@@ -303,7 +344,16 @@ def main():
         if len(raw) > MAX_FILE_BYTES:
             raise ValueError("文件超过50 MiB")
         suffix = sys.argv[1]
-        chunks, warnings = parse_pdf(raw) if suffix == ".pdf" else parse_markdown(raw)
+        if suffix == ".pdf":
+            if len(sys.argv) > 2:
+                with os.fdopen(int(sys.argv[2]), "w") as stream:
+                    chunks, warnings = parse_pdf(
+                        raw, progress=lambda text: print(text, file=stream, flush=True)
+                    )
+            else:
+                chunks, warnings = parse_pdf(raw)
+        else:
+            chunks, warnings = parse_markdown(raw)
         print(json.dumps({"chunks": chunks, "warnings": warnings}, ensure_ascii=False))
     except Exception as error:
         # 解析隔离进程须返回原始错误原因；不把失败文档当成空文档发布。

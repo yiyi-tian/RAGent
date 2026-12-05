@@ -1,4 +1,4 @@
-"""独立文档集合的原子发布与在线查询；man集合不参与发布操作。"""
+"""独立文档集合的原子发布与在线查询。"""
 
 import hashlib
 import os
@@ -8,30 +8,21 @@ import uuid
 from .documents import VERSION
 from .services import Qdrant, ServiceError, request_json
 
-DEFAULT_DOCUMENT_COLLECTION = "linux_documents_v1"
+DEFAULT_DOCUMENT_COLLECTION = "ragent_workspace_docs"
 
 
 def document_collection() -> str:
     name = os.environ.get("RAGENT_DOCUMENTS_COLLECTION") or DEFAULT_DOCUMENT_COLLECTION
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", name):
         raise ValueError("文档集合别名须为1至60位字母、数字、下划线或横线")
-    if name == os.environ.get("RAGENT_QDRANT_COLLECTION", "linux_manual_en_v1"):
+    if name == "linux_manual_en_v1":
         raise ValueError("文档集合不能与man集合同名")
     return name
 
 
-def configured_document_store(embedding, manual_store):
-    return DocumentStore(
-        manual_store.base_url,
-        document_collection(),
-        embedding.model,
-        embedding.base_url,
-    )
-
-
 class DocumentStore(Qdrant):
     def __init__(self, base_url, collection, model, embedding_url, timeout=20):
-        super().__init__(base_url, collection, model, embedding_url, timeout, strategy="vector")
+        super().__init__(base_url, collection, model, embedding_url, timeout)
         self.alias = collection
         self.embedding_url = embedding_url
 

@@ -4,8 +4,10 @@ import json
 import unittest
 from typing import Literal
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
+from ragent.agent import RETRIEVAL_INSTRUCTION
+from ragent.evidence import render_citations
 from ragent.tasks import advance_task, new_task, new_question_task
 
 
@@ -22,6 +24,34 @@ class Script:
 
 
 class TaskTests(unittest.IsolatedAsyncioTestCase):
+    def test_citations_group_locations_without_merging_same_named_documents(self):
+        sources = [
+            {
+                "source": "guide.pdf，第3页",
+                "document_id": document,
+                "chunk_id": chunk,
+                "text": "片段",
+                "score": 0.8,
+            }
+            for document, chunk in (("first", "a"), ("first", "b"), ("other", "c"))
+        ]
+        text, citations = render_citations(
+            "甲【证据2】[证据1]。乙【证据3†L1-L2】。丙【证据99】。", sources
+        )
+        self.assertEqual(text, "甲[1]。乙[2]。丙。")
+        self.assertEqual([source["chunk_id"] for source in citations], ["b", "c"])
+        self.assertNotIn("document_id", citations[0])
+
+        code = "```bash\npwd\n```"
+        text, citations = render_citations(code + "[证据1]\n\n下一段", sources)
+        self.assertEqual(text, code + "\n[1]\n\n下一段")
+        self.assertEqual([source["chunk_id"] for source in citations], ["a"])
+
+    def test_citations_remove_unbound_internal_markers(self):
+        text, citations = render_citations("无效【4†L79-L79】[证据2]。见 [链接](https://example.com)。", [])
+        self.assertEqual(text, "无效。见 [链接](https://example.com)。")
+        self.assertFalse(citations)
+
     def task(self, mode: Literal["cmd", "agent"] = "cmd"):
         return new_task("查看项目再修改", mode, {"name": "project", "cwd": "."})
 
@@ -70,16 +100,19 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                     content="",
                     tool_calls=[
                         {"name": "run_command", "args": {"command": "pwd"}, "id": "command"},
-                        {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "search"},
+                        {"name": "search_documents", "args": {"query": "pwd"}, "id": "search"},
                     ],
                 ),
                 AIMessage(
                     content="",
                     tool_calls=[
-                        {"name": "search_linux_manual", "args": {"query": "pwd"}, "id": "again"}
+                        {"name": "search_documents", "args": {"query": "pwd"}, "id": "again"}
                     ],
                 ),
-                AIMessage(content="有证据的说明[证据1]。重复引用[证据1]，无效引用[证据99]。"),
+                AIMessage(
+                    content="有证据的说明[证据1]。本次目录为 /project。"
+                    "重复引用[证据1]，无效引用[证据99]。"
+                ),
             ]
         )
 
@@ -105,7 +138,16 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         repeated = model.messages[2][-1]
         self.assertIsInstance(repeated, ToolMessage)
         self.assertIn("[证据1] pwd(1)", repeated.content)
+        grounding = [
+            message
+            for message in model.messages[2]
+            if isinstance(message, SystemMessage) and message.content == RETRIEVAL_INSTRUCTION
+        ]
+        self.assertEqual(len(grounding), 1)
         self.assertEqual([source["chunk_id"] for source in final["sources"]], ["pwd"])
+        self.assertIn("有证据的说明[1]。", final["text"])
+        self.assertIn("本次目录为 /project。", final["text"])
+        self.assertNotIn("证据99", final["text"])
 
     async def test_cancel_never_calls_model_again(self):
         model = Script(
@@ -188,7 +230,7 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                 AIMessage(
                     content="",
                     tool_calls=[
-                        {"name": "search_linux_manual", "args": {"query": "ls"}, "id": "search"},
+                        {"name": "search_documents", "args": {"query": "ls"}, "id": "search"},
                         {"name": "run_command", "args": {"command": "touch file"}, "id": "write"},
                     ],
                 )
@@ -300,7 +342,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                 AIMessage(
                     content="",
                     tool_calls=[
-                        {"name": "search_linux_manual", "args": {"query": "touch"}, "id": "manual"},
+                        {"name": "search_documents", "args": {"query": "touch"}, "id": "manual"},
                         {"name": "run_command", "args": {"command": "ls"}, "id": "check"},
                     ],
                 ),
@@ -366,7 +408,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                     content="",
                     tool_calls=[
                         {
-                            "name": "search_linux_manual",
+                            "name": "search_documents",
                             "args": {"query": "shell重定向"},
                             "id": "manual",
                         }
@@ -387,7 +429,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         final = await advance_task(
             new_question_task(parent, "write", "解释重定向"), model, retrieve
         )
-        self.assertIn("search_linux_manual", model.allowed[0])
+        self.assertIn("search_documents", model.allowed[0])
         self.assertEqual(final["sources"][0]["source"], "bash(1)")
         self.assertEqual(json.dumps(parent, sort_keys=True), original)
 
@@ -400,7 +442,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                 AIMessage(
                     content="",
                     tool_calls=[
-                        {"name": "search_linux_manual", "args": {"query": "重定向"}, "id": "lookup"}
+                        {"name": "search_documents", "args": {"query": "重定向"}, "id": "lookup"}
                     ],
                 )
             ]

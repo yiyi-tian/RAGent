@@ -179,7 +179,7 @@ epoll线程不执行命令，也不调用模型或检索。
 
 CHAT、AGENT和CMD向DeepSeek声明deepseek_web_search与deepseek_read_url，
 由服务商自主搜索网页、图片和读取链接；不启动本地Shell，也不需要逐项确认搜索。
-业务函数工具仅包含search_linux_manual和run_command；revise_task及manage_whitelist属于内部控制。
+业务函数工具仅包含search_documents和run_command；revise_task及manage_whitelist属于内部控制。
 manage_whitelist只在支持该能力的客户端AGENT/CMD任务中提供，不执行Shell、不在服务端写配置。
 下载及其他本地命令仍由客户端分级、按当前权限确认，并在规定环境内执行。
 

@@ -9,25 +9,13 @@ from pathlib import Path
 import unittest
 from unittest.mock import call, patch
 
-from aiohttp import web
-from aiohttp.test_utils import TestServer
-from rag.services import Embedding, Qdrant
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from ragent.errors import ModelError
 from ragent.model import DeepSeekModel
-from tools.benchmark_agent import Budget, percentile, measured_retriever, stage_summary
+from tools.benchmark_agent import Budget, percentile, stage_summary
 
 
 class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
-    async def test_controlled_load_uses_user_query_after_system_instructions(self):
-        from tools.controlled_scale import ControlledModel
-
-        model = ControlledModel(1, 0)
-        query = "如何列出隐藏文件？"
-        messages = [SystemMessage(content="系统指令" * 2000), HumanMessage(content=query)]
-        response = await model.ainvoke(messages, ["search_linux_manual"])
-        self.assertEqual(response.tool_calls[0]["args"], {"query": query})
-
     async def test_initial_credits_are_persisted_and_share_the_phase_limit(self):
         from tools.benchmark_workers import Coordinator, RemoteBudget
 
@@ -161,65 +149,6 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(percentile([3, 1, 2], 0.5), 2)
         self.assertIsNone(percentile([], 0.95))
         self.assertEqual(percentile(list(range(1, 9)), 0.95), 8)
-
-    async def test_measured_retrieval_uses_multigrain_production_path(self):
-        match = {"source": "grep(1)", "chunk_id": "test", "text": "证据", "score": 0.1}
-        calls = []
-
-        async def embed(request):
-            calls.append(await request.json())
-            return web.json_response({"data": [{"index": 0, "embedding": [1.0]}]})
-
-        async def collection(request):
-            return web.json_response(
-                {
-                    "status": "ok",
-                    "result": {
-                        "config": {
-                            "params": {"vectors": {"size": 1, "distance": "Cosine"}},
-                            "metadata": {
-                                "ragent_embedding_model": "fixture",
-                                "ragent_embedding_endpoint_sha256": store.embedding_identity,
-                                "ragent_manual_scope": "test",
-                                "ragent_manual_complete": True,
-                            },
-                        }
-                    },
-                }
-            )
-
-        async def batch(request):
-            body = await request.json()
-            self.assertEqual(len(body["searches"]), 2)
-            return web.json_response({"status": "ok", "result": [{"points": []}, {"points": []}]})
-
-        app = web.Application()
-        app.router.add_post("/embeddings", embed)
-        app.router.add_get("/collections/manual", collection)
-        app.router.add_post("/collections/manual/points/query/batch", batch)
-        budget = Budget(10, 10)
-        events = []
-
-        def observe(stage, wait, duration):
-            events.append({"request": "1", "stage": stage, "wait_s": wait, "value": duration})
-
-        async with TestServer(app) as server:
-            address = str(server.make_url("/")).rstrip("/")
-            embedding = Embedding(address, "fixture", "fixture")
-            store = Qdrant(address, "manual", "fixture", address, strategy="context")
-            retrieve, _ = await measured_retriever(embedding, store, budget, observe)
-            try:
-                with patch(
-                    "rag.async_search.ManualContext.select_multigrain", return_value=[match]
-                ):
-                    result = await retrieve("问题")
-            finally:
-                await retrieve.close()
-        self.assertEqual([entry["input"] for entry in calls], [["问题"]])
-        self.assertEqual(budget.counts["embedding"], 1)
-        self.assertIn("[1] grep(1)", result["text"])
-        self.assertEqual(stage_summary(events, {"1"})["qdrant"]["requests"], 1)
-        self.assertEqual(sum(event["stage"] == "qdrant_query" for event in events), 1)
 
     async def test_stage_totals_are_per_request_and_ignore_token_payload(self):
         events = [

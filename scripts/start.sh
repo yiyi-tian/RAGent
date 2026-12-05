@@ -136,10 +136,14 @@ elif [[ $deploy == false ]]; then
     echo '未找到可复用的 Qdrant，请先运行 bash scripts/start.sh --deploy。' >&2
     exit 1
 else
-    "${docker_command[@]}" volume create ragent-linux-manual-qdrant >/dev/null
+    volume=ragent-qdrant-data
+    if "${docker_command[@]}" volume inspect ragent-linux-manual-qdrant >/dev/null 2>&1; then
+        volume=ragent-linux-manual-qdrant
+    fi
+    "${docker_command[@]}" volume create "$volume" >/dev/null
     "${docker_command[@]}" run -d --name ragent-qdrant --restart unless-stopped \
         -p 127.0.0.1:6333:6333 -p 127.0.0.1:6334:6334 \
-        -v ragent-linux-manual-qdrant:/qdrant/storage \
+        -v "$volume:/qdrant/storage" \
         -e QDRANT__TELEMETRY_DISABLED=true \
         qdrant/qdrant@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
 fi
@@ -154,30 +158,7 @@ if [[ $deploy == true ]]; then
         -DPython3_EXECUTABLE="$project_dir/.venv/bin/python"
     cmake --build build -j 2
 
-    echo '检查预构建知识库；缺失时下载并恢复快照，不进行全量向量化。'
-    .venv/bin/python -m rag.snapshot restore
 fi
-
-# 部署和日常启动均只校验本地集合，不发起付费Embedding请求。
-.venv/bin/python - <<'PYTHON'
-from rag.services import ServiceError, configured_services
-
-try:
-    embedding, store = configured_services()
-    info = store._call("GET")
-    metadata = info["result"]["config"].get("metadata", {})
-    if metadata.get("ragent_manual_scope") and metadata.get("ragent_manual_complete") is not True:
-        raise ValueError("英文手册入库尚未完成，请检查快照恢复状态；不会自动覆盖，请使用新集合重新恢复")
-    dimension = info["result"]["config"]["params"]["vectors"]["size"]
-    if embedding.model == "text-embedding-v4" and dimension != 1024:
-        raise ValueError("Embedding 向量维度不匹配")
-    store.ensure_collection(dimension)
-    count = store._call("POST", "/points/count", {"exact": True})
-    if count["result"]["count"] <= 0:
-        raise ValueError("知识库为空，请使用 --deploy 恢复快照")
-except (ServiceError, ValueError, KeyError, TypeError) as error:
-    raise SystemExit(f"本地知识库检查失败：{error}")
-PYTHON
 
 mkdir -p artifacts
 run_dir=$(mktemp -d "$project_dir/artifacts/deploy-XXXXXX")

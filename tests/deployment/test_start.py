@@ -106,33 +106,6 @@ with socket.socket() as listener:
         self.program("build/agent", "#!/bin/sh\nexit 0\n")
         self.program("build/ragent-observe", "#!/bin/sh\nexit 0\n")
         (self.root / "rag/__init__.py").write_text("")
-        (self.root / "rag/services.py").write_text("""
-import os
-
-class ServiceError(Exception):
-    pass
-
-class Embedding:
-    model = "text-embedding-v4"
-    def embed(self, texts):
-        raise AssertionError("日常启动不能调用 Embedding")
-
-class Store:
-    def _call(self, method, path="", data=None):
-        if path:
-            return {"result": {"count": 0 if os.environ.get("TEST_EMPTY") else 2}}
-        metadata = {}
-        if os.environ.get("TEST_INCOMPLETE") == "1":
-            metadata = {"ragent_manual_scope": "test", "ragent_manual_complete": False}
-        return {"result": {"config": {"params": {"vectors": {"size": 1024}},
-                                      "metadata": metadata}}}
-    def ensure_collection(self, dimension):
-        pass
-
-def configured_services():
-    return Embedding(), Store()
-""")
-
         (self.root / "rag/snapshot.py").write_text("""
 from pathlib import Path
 Path("restore.calls").write_text("restore")
@@ -177,11 +150,7 @@ Path("restore.calls").write_text("restore")
                 self.assertEqual(len(records), 1)
                 self.assertRegex(records[0].read_text(), r"^启动耗时：.*s\n$")
                 if deploy:
-                    self.assertIn("预构建知识库", text)
-                    self.assertTrue((self.root / "restore.calls").exists())
-                    self.assertFalse((self.root / "import.calls").exists())
-                    self.assertFalse((self.root / "search.calls").exists())
-                    self.assertIn("volume create", (self.root / "docker.calls").read_text())
+                    self.assertFalse((self.root / "restore.calls").exists())
                     self.assertIn("run -d", (self.root / "docker.calls").read_text())
                 else:
                     for name in (
@@ -201,41 +170,6 @@ Path("restore.calls").write_text("restore")
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=15)
-
-    def test_deploy_rejects_empty_collection(self):
-        self.env["TEST_EMPTY"] = "1"
-        result = subprocess.run(
-            ["bash", "scripts/start.sh", "--deploy"],
-            cwd=self.root,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("知识库为空", result.stderr)
-        self.assertFalse((self.root / "import.calls").exists())
-
-    def test_daily_start_rejects_incomplete_import_without_cloud_calls(self):
-        self.env["TEST_INCOMPLETE"] = "1"
-        result = subprocess.run(
-            ["bash", "scripts/start.sh"],
-            cwd=self.root,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("入库尚未完成", result.stderr)
-        for name in (
-            "import.calls",
-            "search.calls",
-            "restore.calls",
-            "build.calls",
-            "install.calls",
-        ):
-            self.assertFalse((self.root / name).exists(), name)
 
     def test_occupied_port_stops_before_import(self):
         with socket.socket() as listener:

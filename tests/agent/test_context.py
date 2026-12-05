@@ -97,9 +97,9 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("agent", "cmd"):
             state = new_task("查看two_sum", mode, {"name": "project", "cwd": "."})
             self.assertIn(f"当前为{mode.upper()}模式", str(state["messages"]))
-            self.assertIn("收到对应执行结果", str(state["messages"]))
+            self.assertIn("本机事实以本次工具结果为准", str(state["messages"]))
         self.assertIn("原生联网", mode_instruction("chat"))
-        self.assertIn("仅能检索Linux手册", mode_instruction("rag"))
+        self.assertIn("仅检索导入的 PDF 和 Markdown", mode_instruction("rag"))
 
     def test_clock_refreshes_after_midnight_with_explicit_timezone(self):
         zone = timezone(timedelta(hours=8))

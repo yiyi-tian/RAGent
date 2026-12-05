@@ -1,24 +1,26 @@
 """本机客户端文档管理，复用离线同步的原子发布和向量缓存。"""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+from shutil import get_terminal_size
 import sqlite3
 import sys
+import threading
+import time
+from unicodedata import east_asian_width
 from urllib.parse import urlsplit
 import uuid
 
 from .document_import import preview, synchronize
-from .document_store import (
-    DEFAULT_DOCUMENT_COLLECTION,
-    configured_document_store,
-    document_collection,
-)
 from .documents import load_document, scan_documents
-from .manual_import import VectorCache, import_lock
+from .search import EMPTY_KNOWLEDGE
+from .vector_cache import VectorCache, import_lock
 from .services import ServiceError, configured_services, request_json
 
 
@@ -94,7 +96,7 @@ def display_path(path: str) -> str:
 def list_documents(alias, entries):
     print(f"文档库 {alias}")
     if not entries:
-        print("暂未导入文档。")
+        print(EMPTY_KNOWLEDGE)
     for entry in sorted(entries.values(), key=lambda item: item["path"]):
         path = display_path(entry["path"])
         print(f"doc-{entry['document_id']}  {entry['chunk_count']} 片段  {path}")
@@ -137,7 +139,58 @@ def ensure_new_path(entries, path, relative, ignored=None):
             )
 
 
-def prepare_changes(verb, argument, entries, cache):
+@contextmanager
+def progress_status(initial: str) -> Iterator[Callable[[str], None] | None]:
+    """交互终端只刷新当前行；提示或结果出现前清除。"""
+    message = initial
+
+    def update(text: str) -> None:
+        nonlocal message
+        message = text
+
+    if not sys.stderr.isatty() or os.environ.get("TERM") in (None, "", "dumb"):
+        print(initial, file=sys.stderr, flush=True)
+        yield None
+        return
+
+    stopped = threading.Event()
+    started = time.monotonic()
+    clear_line = "\r\x1b[2K"
+
+    def display() -> None:
+        previous = ""
+        while True:
+            elapsed = int(time.monotonic() - started)
+            status = f"{message} · 已用 {elapsed}s"
+            room = get_terminal_size().columns - 1
+            end = 0
+            for character in status:
+                room -= 2 if east_asian_width(character) in ("W", "F") else 1
+                if room < 0:
+                    break
+                end += 1
+            shown = status[:end]
+            if shown != previous:
+                sys.stderr.write(clear_line + shown)
+                sys.stderr.flush()
+                previous = shown
+            if stopped.wait(0.2):
+                break
+
+    worker = threading.Thread(target=display)
+    worker.start()
+    try:
+        yield update
+    finally:
+        stopped.set()
+        worker.join()
+        sys.stderr.write(clear_line)
+        sys.stderr.flush()
+
+
+def prepare_changes(
+    verb, argument, entries, cache, *, progress: Callable[[str], None] | None = None
+):
     report = {
         "root": str(Path.cwd()),
         "documents": dict(entries),
@@ -157,18 +210,19 @@ def prepare_changes(verb, argument, entries, cache):
         if not path.is_file():
             raise ValueError("更新只接受一个 PDF 或 Markdown 文件")
         ensure_new_path(entries, path, path.name, key)
-        document = load_document(path, path.name, cache)
+        document = load_document(path, path.name, cache, progress=progress)
         documents[key] = add_document(document, path, key, entries[key]["document_id"])
     else:
         path = selected_path(argument)
         if path.is_dir():
-            scanned = scan_documents(path, cache)
+            scanned = scan_documents(path, cache, progress=progress)
             if scanned["failures"]:
                 failed = display_path(scanned["failures"][0]["source"])
                 raise ValueError(f"目录中有文档无法解析，本次未导入：{failed}")
             candidates = scanned["documents"]
         elif path.is_file():
-            candidates = {path.name: load_document(path, path.name, cache)}
+            document = load_document(path, path.name, cache, progress=progress)
+            candidates = {path.name: document}
         else:
             raise ValueError("仅支持普通文件或目录")
         if not candidates:
@@ -185,11 +239,8 @@ def prepare_changes(verb, argument, entries, cache):
 def manage(config_path, host, port, verb, argument):
     if not ipaddress.ip_address(host).is_loopback:
         raise ValueError("/docs 仅支持同机部署，请在服务端所在主机运行客户端")
-    alias = document_collection()
-    if alias == DEFAULT_DOCUMENT_COLLECTION:
-        raise ValueError("请为 RAGENT_DOCUMENTS_COLLECTION 配置非默认名称后重启 Agent")
-    embedding, manual = configured_services()
-    store = configured_document_store(embedding, manual)
+    embedding, store = configured_services()
+    alias = store.alias
     check_agent(config_path, host, port, store.identity())
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ragent"
     with import_lock(cache_home / "document-locks", store.url):
@@ -199,10 +250,11 @@ def manage(config_path, host, port, verb, argument):
             list_documents(alias, entries)
             return
         with VectorCache(cache_home / "documents", embedding.base_url, embedding.model) as cache:
-            report = prepare_changes(verb, argument, entries, cache)
-            changes = preview(
-                report, {key: entry["revision"] for key, entry in entries.items()}, cache
-            )
+            with progress_status("正在读取文档并计算导入范围…") as update:
+                report = prepare_changes(verb, argument, entries, cache, progress=update)
+                changes = preview(
+                    report, {key: entry["revision"] for key, entry in entries.items()}, cache
+                )
             if not any(changes[key] for key in ("added", "changed", "removed")):
                 print("文档内容和路径均无变化。")
                 return
@@ -225,9 +277,24 @@ def manage(config_path, host, port, verb, argument):
             }:
                 print("已取消，文档库未修改。")
                 return
-            check_agent(config_path, host, port, store.identity())
-            print("正在更新文档索引…", flush=True)
-            result = synchronize(report, cache, embedding, store, previous, changes)
+            with progress_status("正在准备更新文档索引…") as update:
+                def show_index_progress(written: int, total: int) -> None:
+                    if update is None:
+                        return
+                    percent = written * 100 // total if total else 100
+                    stage = "正在校验并发布" if written == total else "正在向量化并写入索引"
+                    update(f"{stage} {percent}%（{written}/{total} 片段）")
+
+                check_agent(config_path, host, port, store.identity())
+                result = synchronize(
+                    report,
+                    cache,
+                    embedding,
+                    store,
+                    previous,
+                    changes,
+                    progress=show_index_progress,
+                )
             for warning in result.get("cleanup_warnings", []):
                 print(display_path(warning), file=sys.stderr)
             print("文档库已更新，可立即检索。")

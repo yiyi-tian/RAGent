@@ -72,9 +72,6 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(report["cases"][4]["results"], [])
 
     def test_dataset_validation(self):
-        dataset, checksum = load_dataset("tests/rag/evaluation_v1.json")
-        self.assertEqual(len(dataset["cases"]), 32)
-        self.assertEqual(len(checksum), 64)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "bad.json"
             path.write_text(
@@ -94,7 +91,7 @@ class EvaluationTests(unittest.TestCase):
     def test_existing_report_rejected_before_service(self):
         with (
             tempfile.NamedTemporaryFile() as output,
-            patch("sys.argv", ["evaluate", "--output", output.name]),
+            patch("sys.argv", ["evaluate", "--dataset", __file__, "--output", output.name]),
             patch("tools.evaluate_rag.configured_services") as service,
         ):
             self.assertEqual(main(), 1)

@@ -291,7 +291,7 @@ async def clients(port, args):
         requests = []
         for query in RETRIEVAL_QUERIES:
             if args.mode in ("mixed", "agent"):
-                requests.append({"kind": 4, "query": "请检索 Linux 手册后回答：" + query})
+                requests.append({"kind": 4, "query": "请检索用户文档后回答：" + query})
             if args.mode in ("mixed", "rag"):
                 requests.append({"kind": 2, "query": query})
         child = await asyncio.create_subprocess_exec(
@@ -321,7 +321,7 @@ async def clients(port, args):
             )
             query = RETRIEVAL_QUERIES[((identity - 1) // 2) % len(RETRIEVAL_QUERIES)]
             if mode == "agent":
-                query = "请检索 Linux 手册后回答：" + query
+                query = "请检索用户文档后回答：" + query
             writer = None
             row = {"id": str(identity), "mode": mode, "code": "IO_ERROR", "started_s": started}
             try:

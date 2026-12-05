@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from aiohttp.test_utils import TestServer
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragent.errors import ModelError
 
 from ragent.__main__ import create_app
@@ -183,7 +183,20 @@ class QuestionModel(ProposalModel):
     async def ainvoke(self, messages, allowed):
         if self.history_model is not None:
             return await self.history_model.ainvoke(messages, allowed)
-        if "用户正在确认命令前追问" not in str(messages[0].content):
+        question_context = False
+        for message in messages:
+            if not isinstance(message, HumanMessage) or not isinstance(message.content, str):
+                continue
+            try:
+                context = json.loads(message.content)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(context, dict) and {
+                "task", "command", "workspace", "policy"
+            } <= context.keys():
+                question_context = True
+                break
+        if not question_context:
             if (self.revision_command or self.revision_final) and any(
                 "用户修改：" in str(message.content) for message in messages
             ):

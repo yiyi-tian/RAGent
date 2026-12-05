@@ -22,7 +22,7 @@ from aiohttp import web
 from ragent.__main__ import create_app
 from ragent.errors import ModelError
 from ragent.model import DeepSeekModel
-from ragent.retrieval import AsyncManualRetriever
+from ragent.retrieval import AsyncDocumentRetriever
 from rag.services import configured_services
 
 from tools.performance_common import percentile
@@ -31,7 +31,7 @@ REQUEST = contextvars.ContextVar("request", default="")
 QUERIES = {
     "chat": "用中文简要解释 Linux 文件权限。",
     "rag": "如何列出目录中的隐藏文件？",
-    "agent": "请调用 Linux 手册检索工具，说明如何修改用户密码。",
+    "agent": "请调用 用户文档检索工具，说明如何修改用户密码。",
 }
 
 RETRIEVAL_QUERIES = (
@@ -44,7 +44,7 @@ RETRIEVAL_QUERIES = (
 
 async def measured_retriever(embedding, store, budget, observe):
     """使用在线异步传输测量检索，逐次消耗预算。"""
-    retrieve = AsyncManualRetriever(embedding, store, cache_ttl=0)
+    retrieve = AsyncDocumentRetriever(embedding, store)
 
     async def before_embedding():
         await asyncio.to_thread(budget.take, "embedding")
@@ -224,7 +224,7 @@ async def measure(args):
     retrieve, startup_seconds = await measured_retriever(embedding, store, budget, observe)
     report["retrieval"] = {
         "collection": store.url.rsplit("/", 1)[-1],
-        "strategy": store.retrieval_strategy,
+        "strategy": "document-vector",
         "index_startup_s": startup_seconds,
         "workers": retrieve.workers,
     }
@@ -418,7 +418,7 @@ async def measure(args):
                             for query in RETRIEVAL_QUERIES:
                                 if mode in ("mixed", "agent"):
                                     requests.append(
-                                        {"kind": 4, "query": "请检索 Linux 手册后回答：" + query}
+                                        {"kind": 4, "query": "请检索用户文档后回答：" + query}
                                     )
                                 if mode in ("mixed", "rag"):
                                     requests.append({"kind": 2, "query": query})
@@ -470,7 +470,7 @@ async def measure(args):
                                     query_index = index // 2 if mode == "mixed" else index
                                     query = RETRIEVAL_QUERIES[query_index % len(RETRIEVAL_QUERIES)]
                                     if mode == "agent" or (mode == "mixed" and serial % 2 != 0):
-                                        query = "请检索 Linux 手册后回答：" + query
+                                        query = "请检索用户文档后回答：" + query
                                 tasks.append(asyncio.create_task(client(serial, query)))
                             started = time.monotonic()
                             python_cpu = time.process_time()

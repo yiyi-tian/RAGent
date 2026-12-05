@@ -1,13 +1,14 @@
 """文档镜像同步：复用向量缓存，完整校验新一代集合后切换别名。"""
 
 import logging
+from collections.abc import Callable
 import math
 import threading
 import time
 
 from .document_store import DocumentStore
 from .documents import VERSION
-from .manual_import import VectorCache, embed_chunks
+from .vector_cache import VectorCache, embed_chunks
 from .services import ServiceError
 
 LOGGER = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def preview(report: dict, inventory: dict, cache: VectorCache) -> dict:
     }
 
 
-def copy_unchanged(store, target, previous, unchanged, dimension):
+def copy_unchanged(store, target, previous, unchanged, dimension, progress):
     copied = 0
     batch = []
     vectors = []
@@ -65,11 +66,13 @@ def copy_unchanged(store, target, previous, unchanged, dimension):
         if len(batch) == 10:
             target.upsert(batch, vectors)
             copied += len(batch)
+            progress(copied)
             batch = []
             vectors = []
     if batch:
         target.upsert(batch, vectors)
         copied += len(batch)
+        progress(copied)
     return copied
 
 
@@ -100,6 +103,8 @@ def synchronize(
     store: DocumentStore,
     previous: str | None,
     changes: dict,
+    *,
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     if report["failures"]:
         raise ValueError("源目录扫描失败，本次未发布")
@@ -123,7 +128,13 @@ def synchronize(
     count = 0
     publishing = False
     stopped = threading.Event()
+
+    def report_count(written: int) -> None:
+        if progress is not None:
+            progress(written, changes["chunks"])
+
     try:
+        report_count(0)
         if dimension is not None:
             target.ensure_collection(dimension, create=True, metadata=metadata)
         for source in new_names:
@@ -145,9 +156,13 @@ def synchronize(
                     payloads.append(payload)
                 target.upsert(payloads, vectors)
                 count += len(batch)
+                report_count(count)
         unchanged = set(report["documents"]) - set(new_names)
         if previous_store is not None and unchanged and dimension is not None:
-            count += copy_unchanged(store, target, previous_store, unchanged, dimension)
+            count += copy_unchanged(
+                store, target, previous_store, unchanged, dimension,
+                lambda copied: report_count(count + copied),
+            )
         if dimension is None:
             raise ValueError("没有可发布的文档或已有向量配置")
         store.validate(target, dimension)

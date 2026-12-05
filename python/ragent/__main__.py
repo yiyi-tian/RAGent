@@ -23,7 +23,7 @@ def create_app(
     from rag.services import ServiceError
     from .agent import MockModel, RetrievalError, answer
     from .errors import ModelError
-    from .retrieval import AsyncManualRetriever
+    from .retrieval import AsyncDocumentRetriever
     from .streaming import stream_response
     from .tasks import install_task_route
     from .telemetry import TrackedModel, model_metadata, telemetry_middleware
@@ -91,7 +91,7 @@ def create_app(
 
     async def health(request):
         body = {"alive": True, "model_info": model_metadata(model)}
-        if isinstance(retriever, AsyncManualRetriever) and retriever.documents is not None:
+        if isinstance(retriever, AsyncDocumentRetriever):
             body["documents_identity"] = retriever.documents.identity()
         return web.json_response(body)
 
@@ -122,7 +122,7 @@ def create_app(
     if getattr(model, "supports_answer_stream", False):
         middlewares.insert(0, stream_response)
     app = web.Application(client_max_size=1024 * 1024, middlewares=middlewares)
-    if isinstance(retriever, AsyncManualRetriever):
+    if isinstance(retriever, AsyncDocumentRetriever):
 
         async def start_retrieval(application):
             await retriever.start()

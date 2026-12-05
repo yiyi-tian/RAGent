@@ -7,8 +7,6 @@ import json
 from pathlib import Path
 import sys
 
-from rag.search import search_linux_manual
-from rag.document_store import configured_document_store
 from rag.services import ServiceError, configured_services
 
 
@@ -128,26 +126,18 @@ def evaluate(dataset, search):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Linux 手册来源级检索评测")
-    parser.add_argument("--dataset", default="tests/rag/evaluation_v1.json")
+    parser = argparse.ArgumentParser(description="用户文档来源级检索评测")
+    parser.add_argument("--dataset", required=True)
     parser.add_argument("--output", help="将报告写入指定文件；不覆盖已有文件")
-    parser.add_argument(
-        "--documents", action="store_true", help="联合检索；评测问题须标注source_type"
-    )
     args = parser.parse_args()
     try:
-        dataset, digest = load_dataset(args.dataset)
         if args.output and Path(args.output).exists():
             raise FileExistsError("报告文件已存在")
+        dataset, digest = load_dataset(args.dataset)
         embedding, store = configured_services()
-        documents = None
-        if args.documents:
-            if any("source_type" not in case for case in dataset["cases"]):
-                raise ValueError("联合评测每个问题须标注source_type")
-            documents = configured_document_store(embedding, store)
         report = evaluate(
             dataset,
-            lambda query, limit: search_linux_manual(query, embedding, store, limit, documents),
+            lambda query, limit: store.search_documents(embedding.embed([query])[0], limit),
         )
         report.update(
             {
@@ -157,8 +147,8 @@ def main():
                 "collection": store.url.rsplit("/", 1)[-1],
                 "created_at_utc": datetime.now(timezone.utc).isoformat(),
                 "limit": 5,
-                "joint_evidence_limit": 10 if documents is not None else 5,
-                "metric_scope": "per-source-type" if documents is not None else "manual",
+                "joint_evidence_limit": 5,
+                "metric_scope": "documents",
             }
         )
         text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"

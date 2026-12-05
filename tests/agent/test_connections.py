@@ -6,8 +6,9 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from rag.services import Embedding, Qdrant, ServiceError
-from ragent.retrieval import AsyncManualRetriever
+from rag.services import Embedding, ServiceError
+from rag.document_store import DocumentStore
+from ragent.retrieval import AsyncDocumentRetriever
 
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
@@ -26,11 +27,10 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_get("/{path}", response)
         async with TestServer(app) as server:
             address = str(server.make_url("/")).rstrip("/")
-            retrieve = AsyncManualRetriever(
+            retrieve = AsyncDocumentRetriever(
                 Embedding(address, "fixture", "fixture"),
-                Qdrant(address, "manual", "fixture", address),
+                DocumentStore(address, "fixture", "fixture", address),
                 workers=1,
-                cache_ttl=0,
             )
             transport = await retrieve.start()
             try:

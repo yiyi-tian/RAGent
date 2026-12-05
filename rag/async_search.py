@@ -10,8 +10,6 @@ import aiohttp
 from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
-from .chunking import VERSION, distinct_matches
-from .context import ManualContext
 from .document_store import DocumentStore
 from .runtime import remaining_timeout
 from .services import (
@@ -29,16 +27,12 @@ class AsyncSearch:
         self,
         session: aiohttp.ClientSession,
         embedding: Embedding,
-        store: Qdrant,
-        documents: DocumentStore | None,
+        documents: DocumentStore,
     ):
         self.session = session
         self.embedding = embedding
-        self.store = store
         self.documents = documents
-        addresses = {embedding.base_url, store.base_url}
-        if documents is not None:
-            addresses.add(documents.base_url)
+        addresses = {embedding.base_url, documents.base_url}
         self.proxies = {address: self.proxy(address) for address in addresses}
         self.observe: Callable[[str, float, float], None] | None = None
 
@@ -164,103 +158,8 @@ class AsyncSearch:
             raise ServiceError("Qdrant 返回错误状态")
         return result
 
-    def verify_collection(self, info, dimension):
-        store = self.store
-        store._validate_collection(info, dimension)
-        store.verified_collection = (store.url, store.model, store.embedding_identity, dimension)
-
-    async def prepare_index(self):
-        store = self.store
-        if store.retrieval_strategy != "context":
-            return
-        info = await self.qdrant(store, "GET")
-        try:
-            config = info["result"]["config"]
-            dimension = config["params"]["vectors"]["size"]
-        except (KeyError, TypeError) as error:
-            raise ServiceError("Qdrant 索引缺少向量配置") from error
-        self.verify_collection(info, dimension)
-        metadata = config.get("metadata", {})
-        if metadata.get("ragent_manual_scope"):
-            if metadata.get("ragent_manual_complete") is not True:
-                raise ServiceError("英文手册集合尚未完成同步")
-            store.lazy_context = True
-            return
-        chunks = []
-        offset = None
-        while True:
-            request: dict[str, Any] = {"limit": 128, "with_payload": True, "with_vector": False}
-            if offset is not None:
-                request["offset"] = offset
-            response = await self.qdrant(store, "POST", "/points/scroll", request)
-            try:
-                page = response["result"]
-                chunks.extend(store._point_payload(point) for point in page["points"])
-                next_offset = page["next_page_offset"]
-            except (KeyError, TypeError, ValueError) as error:
-                raise ServiceError("Qdrant 索引载荷格式错误") from error
-            if next_offset is None:
-                break
-            if next_offset == offset:
-                raise ServiceError("Qdrant 索引分页异常")
-            offset = next_offset
-        store.search_index = ManualContext(chunks)
-
-    async def check_ready(self):
-        store = self.store
-        store.validate_ready(await self.qdrant(store, "GET", timeout=2))
+    async def current(self) -> tuple[Qdrant, dict] | None:
         documents = self.documents
-        if documents is not None:
-            info = await self.qdrant(documents, "GET", missing=True, timeout=2)
-            if info is not None:
-                documents.validate(documents, info=info)
-
-    async def search_manual(self, vector, limit):
-        store = self.store
-        identity = (store.url, store.model, store.embedding_identity, len(vector))
-        if store.verified_collection != identity:
-            info = await self.qdrant(store, "GET", missing=True)
-            if info is None:
-                raise ServiceError("Qdrant 集合不存在，请先导入")
-            self.verify_collection(info, len(vector))
-
-        index = store.search_index
-        if store.lazy_context or (index is not None and index.multigrain):
-            response = await self.qdrant(
-                store, "POST", "/points/query/batch", store.batch_request(vector, max(20, limit))
-            )
-            coarse, fine = store.parse_batch(response)
-            if index is not None:
-                return index.select_multigrain(coarse, fine, limit)
-            chunks = {chunk["chunk_id"]: chunk for chunk in coarse + fine}
-            frontier = list(chunks.values())
-            for _ in range(2):
-                expected = store.context_targets(frontier, chunks)
-                if not expected:
-                    break
-                response = await self.qdrant(
-                    store,
-                    "POST",
-                    "/points",
-                    {"ids": list(expected), "with_payload": True, "with_vector": False},
-                )
-                frontier = store.merge_context(response, expected, chunks)
-            return ManualContext(list(chunks.values())).select_multigrain(
-                coarse, fine, limit, fine_weight=1.5
-            )
-
-        request = store.search_request(vector, max(20 if index is not None else 10, limit))
-        matches = store.parse_search(await self.qdrant(store, "POST", "/points/query", request))
-        if index is not None:
-            return index.select(matches, limit)
-        if matches and matches[0].get("chunking_version") in (VERSION, "entry-v3"):
-            return distinct_matches(matches, limit)
-        return matches[:limit]
-
-    async def search_documents(self, vector, limit):
-        documents = self.documents
-        if documents is None:
-            return []
         key = os.environ.get("RAGENT_QDRANT_API_KEY")
         headers = {"api-key": key} if key else {}
         aliases = await self.request(
@@ -272,11 +171,20 @@ class AsyncSearch:
         if name is None:
             if await self.qdrant(documents, "GET", missing=True) is not None:
                 raise ServiceError("文档逻辑名称已被普通集合占用，不能原子发布")
-            return []
+            return None
         store = documents.generation(name)
-        documents.validate(store, len(vector), info=await self.qdrant(store, "GET"))
+        info = documents.validate(store, info=await self.qdrant(store, "GET"))
+        if info["result"].get("points_count") == 0:
+            return None
+        return store, info
+
+    async def search_documents(
+        self, current: tuple[Qdrant, dict], vector: list[float], limit: int
+    ):
+        store, info = current
+        self.documents.validate(store, len(vector), info=info)
         request = store.search_request(vector, max(10, limit))
         matches = store.parse_search(await self.qdrant(store, "POST", "/points/query", request))
-        # 文档库独立按余弦分数过滤，不与手册检索分数混排。
+        # 排除与问题相关度过低的候选。
         relevant = [match for match in matches if match["score"] >= 0.45]
-        return documents.select_matches(relevant, limit)
+        return self.documents.select_matches(relevant, limit)

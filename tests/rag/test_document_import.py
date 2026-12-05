@@ -1,4 +1,4 @@
-"""文档原子发布、镜像删除、缓存及联合检索；可选连接真实Qdrant独立集合。"""
+"""文档原子发布、镜像删除、缓存及来源检索；可选连接真实Qdrant独立集合。"""
 
 from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
@@ -16,8 +16,7 @@ from rag.document_import import preview, synchronize
 from rag.document_manage import inventory, manage, prepare_changes
 from rag.document_store import DocumentStore
 from rag.documents import scan_documents
-from rag.manual_import import VectorCache, import_lock
-from rag.search import search_linux_manual
+from rag.vector_cache import VectorCache, import_lock
 from rag.services import Qdrant, ServiceError
 from ragent.retrieval import format_matches
 from tests.document_fixtures import FixtureEmbedding, pdf_bytes
@@ -171,16 +170,6 @@ class DocumentImportTests(unittest.TestCase):
         self.assertEqual([value["path"] for value in entries.values()], [str(extra)])
         self.assertTrue(renamed.is_file())
 
-    def test_interactive_management_protects_default_collection(self):
-        for value in ("", "linux_documents_v1"):
-            with (
-                patch.dict(os.environ, {"RAGENT_DOCUMENTS_COLLECTION": value}),
-                patch("rag.document_manage.configured_services") as configured,
-            ):
-                with self.assertRaisesRegex(ValueError, "非默认名称"):
-                    manage(Path("unused.json"), "127.0.0.1", 9000, "list", "")
-                configured.assert_not_called()
-
     def test_repeated_import_update_delete_and_rename(self):
         self.write()
         first = self.run_import()
@@ -289,8 +278,7 @@ class DocumentImportTests(unittest.TestCase):
             str(self.root / "cli-cache"),
         ]
         with (
-            patch("rag.document_cli.configured_services", return_value=(self.embedding, None)),
-            patch("rag.document_cli.configured_document_store", return_value=self.store),
+            patch("rag.document_cli.configured_services", return_value=(self.embedding, self.store)),
             patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "xdg")}),
         ):
             for extra, expected in [
@@ -331,7 +319,7 @@ class DocumentImportTests(unittest.TestCase):
         with self.assertRaises(OSError):
             scan_documents(self.root / "missing", self.cache)
 
-    def test_joint_retrieval_reuses_one_embedding_and_returns_sources(self):
+    def test_document_retrieval_uses_one_embedding_and_returns_sources(self):
         pages = [f"pdfkey{index:02d} document fact number {index}" for index in range(10)]
         (self.source / "manual.pdf").write_bytes(pdf_bytes(pages))
         sections = [
@@ -339,73 +327,55 @@ class DocumentImportTests(unittest.TestCase):
         ]
         (self.source / "notes.md").write_text("\n".join(sections))
         self.run_import()
-        manual = self.store.generation(self.store.alias + "_manual_fixture")
-        manual.ensure_collection(31, create=True)
-        chunks = []
-        for index in range(10):
-            chunks.append(
-                {
-                    "source": f"man-fixture-{index}(1)",
-                    "chunk_id": str(uuid.uuid4()),
-                    "text": f"mankey{index:02d} manual fact {index}",
-                }
-            )
-        manual.upsert(chunks, self.embedding.embed([chunk["text"] for chunk in chunks]))
-        try:
-            cases = []
-            retrieved = {}
-            for kind in ("pdf", "md", "man"):
-                source_type = {"pdf": "pdf", "md": "markdown", "man": "man"}[kind]
-                for index in range(10):
-                    query = f"{kind}key{index:02d}"
-                    calls = len(self.embedding.calls)
-                    matches = search_linux_manual(
-                        query, self.embedding, manual, documents=self.store
-                    )
-                    self.assertEqual(len(self.embedding.calls), calls + 1)
-                    retrieved[query] = matches
-                    if kind == "pdf":
-                        expected = f"manual.pdf，第{index + 1}页"
-                    elif kind == "md":
-                        line = index * 4 + 3
-                        expected = f"notes.md，Topic {index}，行{line}–{line}"
-                    else:
-                        expected = f"man-fixture-{index}(1)"
-                    cases.append(
-                        {
-                            "id": query,
-                            "query": query,
-                            "source_type": source_type,
-                            "expected_sources": [expected],
-                        }
-                    )
-                    self.assertLessEqual(len(matches), 10)
-                    group = [
-                        match
-                        for match in matches
-                        if match.get("document_type", "man") == source_type
-                    ]
-                    self.assertTrue(any(query in match["text"] for match in group[:5]), query)
-                    formatted = format_matches(matches)
-                    self.assertTrue(any(query in source["text"] for source in formatted["sources"]))
-            report = evaluate({"cases": cases}, lambda query, limit: retrieved[query])
-            for group in report["groups"].values():
-                self.assertEqual(group["positive"], 10)
-                self.assertEqual(group["source_hit_at_5"], 10)
-            self.assertEqual(report["summary"]["joint_evidence_hit"], 30)
-            report["dataset_version"] = "documents-controlled-v1"
-            report["embedding"] = "deterministic-fixture-not-semantic-model"
-            if os.environ.get("RAGENT_DOCUMENT_TEST_REPORT_DIR"):
-                directory = Path(os.environ["RAGENT_DOCUMENT_TEST_REPORT_DIR"])
-                directory.mkdir(parents=True, exist_ok=True)
-                backend = "qdrant" if type(self.store) is DocumentStore else "in-memory"
-                (directory / f"{backend}.json").write_text(
-                    json.dumps(report, ensure_ascii=False, indent=2)
+        cases = []
+        retrieved = {}
+        for kind in ("pdf", "md"):
+            source_type = {"pdf": "pdf", "md": "markdown"}[kind]
+            for index in range(10):
+                query = f"{kind}key{index:02d}"
+                calls = len(self.embedding.calls)
+                matches = self.store.search_documents(self.embedding.embed([query])[0])
+                self.assertEqual(len(self.embedding.calls), calls + 1)
+                retrieved[query] = matches
+                if kind == "pdf":
+                    expected = f"manual.pdf，第{index + 1}页"
+                else:
+                    line = index * 4 + 3
+                    expected = f"notes.md，Topic {index}，行{line}–{line}"
+                cases.append(
+                    {
+                        "id": query,
+                        "query": query,
+                        "source_type": source_type,
+                        "expected_sources": [expected],
+                    }
                 )
-            first = self.store.search_documents(self.embedding.embed(["pdfkey00"])[0])[0]
-            self.assertIn("第1页", first["source"])
-        finally:
-            manual._call("DELETE")
+                self.assertLessEqual(len(matches), 10)
+                group = [
+                    match
+                    for match in matches
+                    if match.get("document_type", "man") == source_type
+                ]
+                self.assertTrue(any(query in match["text"] for match in group[:5]), query)
+                formatted = format_matches(matches)
+                self.assertTrue(any(query in source["text"] for source in formatted["sources"]))
+        report = evaluate({"cases": cases}, lambda query, limit: retrieved[query])
+        for group in report["groups"].values():
+            self.assertEqual(group["positive"], 10)
+            self.assertEqual(group["source_hit_at_5"], 10)
+        self.assertEqual(report["summary"]["joint_evidence_hit"], 20)
+        report["dataset_version"] = "documents-controlled-v1"
+        report["embedding"] = "deterministic-fixture-not-semantic-model"
+        if os.environ.get("RAGENT_DOCUMENT_TEST_REPORT_DIR"):
+            directory = Path(os.environ["RAGENT_DOCUMENT_TEST_REPORT_DIR"])
+            directory.mkdir(parents=True, exist_ok=True)
+            backend = "qdrant" if type(self.store) is DocumentStore else "in-memory"
+            (directory / f"{backend}.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2)
+            )
+        first = self.store.search_documents(self.embedding.embed(["pdfkey00"])[0])[0]
+        self.assertIn("第1页", first["source"])
+
 
 
 @unittest.skipUnless(os.environ.get("RAGENT_TEST_QDRANT_URL"), "显式启用真实Qdrant独立集合测试")

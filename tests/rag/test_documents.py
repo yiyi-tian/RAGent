@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from rag.documents import MAX_FILE_BYTES, parse_isolated, parse_markdown, parse_pdf, scan_documents
-from rag.manual_import import VectorCache
+from rag.vector_cache import VectorCache
 from tests.document_fixtures import pdf_bytes
 
 

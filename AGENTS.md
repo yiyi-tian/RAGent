@@ -4,7 +4,7 @@
 
 ## 项目背景与依据
 
-RAGent 客户端、网络服务和受控执行边界使用 C17；Agent 编排和 Linux 手册离线入库使用 Python，在线 Agent 使用 LangChain。系统支持默认 AGENT 模式和 CHAT、RAG、CMD 三种受限模式。
+RAGent 客户端、网络服务和受控执行边界使用 C17；Agent 编排和 用户文档入库使用 Python，在线 Agent 使用 LangChain。系统支持默认 AGENT 模式和 CHAT、RAG、CMD 三种受限模式。
 
 开始相关工作前，阅读对应的项目文档：
 
@@ -30,7 +30,7 @@ Python 中构造工具调用时，采用以下展开程度：
 ```python
 calls = []
 for index, name in enumerate(allowed):
-    if name == "search_linux_manual":
+    if name == "search_documents":
         args = {"query": messages[0].content}
     else:
         args = {"target": "memory"}

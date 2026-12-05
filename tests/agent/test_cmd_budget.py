@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.validate_cmd import Budget, observation_proposal, source_hit
+from tools.validate_cmd import Budget, observation_proposal
 
 
 class CmdBudgetTests(unittest.TestCase):
@@ -45,17 +45,6 @@ class ObservationAuthorizationTests(unittest.TestCase):
         self.assertFalse(observation_proposal({"commands": [{"command": "pwd", "cwd": ".."}]}))
         for commands in (None, [], [None], [{"command": "pwd"}], "pwd"):
             self.assertFalse(observation_proposal({"commands": commands}))
-
-
-class SourceVerdictTests(unittest.TestCase):
-    def test_answer_mentions_are_not_evidence(self):
-        final = {"text": "没有ls(1)证据", "sources": [{"source": "man(1)"}]}
-        self.assertFalse(source_hit(final, "ls(1)"))
-
-    def test_actual_source_identity_is_required(self):
-        self.assertTrue(source_hit({"sources": [{"source": "ls(1)"}]}, "ls(1)"))
-        self.assertFalse(source_hit(None, "ls(1)"))
-        self.assertFalse(source_hit({"sources": None}, "ls(1)"))
 
 
 if __name__ == "__main__":

@@ -269,12 +269,45 @@ static void update_wait(ClientUI *ui, const char *phase)
     ui->last_wait_update_ms = now;
 }
 
-static void display_answer_text(ClientUI *ui, const unsigned char *data, size_t length)
+static const char citation_color[] = "\033[38;2;198;160;246m";
+
+static size_t write_answer_batch(const char *text, size_t start, size_t end, size_t source_count)
+{
+    size_t plain_start = start;
+    for (size_t index = start; source_count > 0 && index < end; ++index) {
+        if (text[index] != '[' || text[index + 1] < '1' || text[index + 1] > '9') {
+            continue;
+        }
+        char *closing = NULL;
+        unsigned long long number = strtoull(text + index + 1, &closing, 10);
+        if (*closing != ']' || number > source_count) {
+            continue;
+        }
+        /* 一次写完整个引用，避免动画刷新从编号中间断开。 */
+        size_t citation_end = (size_t)(closing - text) + 1;
+        fwrite(text + plain_start, 1, index - plain_start, stdout);
+        fputs(citation_color, stdout);
+        fwrite(text + index, 1, citation_end - index, stdout);
+        fputs("\033[0m", stdout);
+        if (end < citation_end) {
+            end = citation_end;
+        }
+        plain_start = citation_end;
+        index = citation_end - 1;
+    }
+    fwrite(text + plain_start, 1, end - plain_start, stdout);
+    return end;
+}
+
+static void display_answer_text(
+    ClientUI *ui, const unsigned char *data, size_t length, size_t source_count)
 {
     const char *term = getenv("TERM");
-    if (!ui->interactive || ui->finished_ms < 0 || *ui->interrupted ||
-        !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) ||
-        term == NULL || strcmp(term, "dumb") == 0) {
+    bool animate = ui->interactive && ui->finished_ms >= 0 && !*ui->interrupted &&
+        isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+        term != NULL && strcmp(term, "dumb") != 0;
+    size_t colored_sources = terminal_style() ? source_count : 0;
+    if (!animate && colored_sources == 0) {
         terminal_write(stdout, data, length);
         return;
     }
@@ -285,6 +318,11 @@ static void display_answer_text(ClientUI *ui, const unsigned char *data, size_t 
         return;
     }
     size_t bytes = strlen(text);
+    if (!animate) {
+        write_answer_batch(text, 0, bytes, colored_sources);
+        free(text);
+        return;
+    }
     size_t batch_size = (bytes + 63) / 64;
     if (batch_size < 12) {
         batch_size = 12;
@@ -300,9 +338,8 @@ static void display_answer_text(ClientUI *ui, const unsigned char *data, size_t 
         while (end < bytes && ((unsigned char)text[end] & 0xc0) == 0x80) {
             ++end;
         }
-        fwrite(text + offset, 1, end - offset, stdout);
+        offset = write_answer_batch(text, offset, end, colored_sources);
         fflush(stdout);
-        offset = end;
         int64_t now = client_monotonic_ms();
         if (offset == bytes || started < 0 || now < 0 || now - started >= 985 ||
             *ui->interrupted) {
@@ -313,7 +350,7 @@ static void display_answer_text(ClientUI *ui, const unsigned char *data, size_t 
         }
     }
     if (offset < bytes) {
-        fputs(text + offset, stdout);
+        write_answer_batch(text, offset, bytes, colored_sources);
     }
     /* 最终响应已到达，此时 Ctrl+C 只跳过正文动画。 */
     *ui->interrupted = 0;
@@ -389,22 +426,30 @@ int client_ui_display_response(ClientUI *ui, const Frame *frame, MessageType req
             return -1;
         }
     }
+    size_t source_count = json_object_array_length(sources);
     if (!frame->stream) {
         display_answer_text(ui, (const unsigned char *)json_object_get_string(text),
-                            (size_t)json_object_get_string_len(text));
+                            (size_t)json_object_get_string_len(text), source_count);
     }
     putchar('\n');
-    for (size_t index = 0; index < json_object_array_length(sources); ++index) {
+    if (source_count > 0) {
+        puts("来源：");
+    }
+    bool color = terminal_style();
+    for (size_t index = 0; index < source_count; ++index) {
         json_object *source = json_object_array_get_idx(sources, index);
         json_object *name = json_object_object_get(source, "source");
-        json_object *chunk = json_object_object_get(source, "chunk_id");
-        fputs("来源：", stdout);
+        if (color) {
+            fputs(citation_color, stdout);
+        }
+        printf("[%zu]", index + 1);
+        if (color) {
+            fputs("\033[0m", stdout);
+        }
+        putchar(' ');
         terminal_write(stdout, (const unsigned char *)json_object_get_string(name),
                        (size_t)json_object_get_string_len(name));
-        fputs(" [", stdout);
-        terminal_write(stdout, (const unsigned char *)json_object_get_string(chunk),
-                       (size_t)json_object_get_string_len(chunk));
-        fputs("]\n", stdout);
+        putchar('\n');
     }
     json_object_put(body);
     return 0;
@@ -458,7 +503,7 @@ static void print_help(void)
     puts("指令          说明\n"
          "/agent        Agent 自动选择可用工具\n"
          "/chat         模型对话，可自主联网，不操作工作区\n"
-         "/rag          检索 Linux 知识库后回答，并显示来源\n"
+         "/rag          检索用户文档后回答，并显示来源\n"
          "/cmd          调用操作工具并解释结果\n"
          "/details      查看本次会话的本地执行记录\n"
          "/permissions  切换执行权限：逐项确认 / 自动执行\n"

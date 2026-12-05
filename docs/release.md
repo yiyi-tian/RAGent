@@ -1,17 +1,17 @@
 # 发布与交付验收
 
-本页记录历史 `v0.2.0` 冻结验收和独立发布的知识库快照。快照仍用于当前默认部署。
+本页记录历史 `v0.2.0` 冻结验收和独立发布的知识库快照。此快照对应旧版部署。
 当前源码的验证入口见[验证说明](testing.md)。
 
-2026-11-19发布预构建英文手册知识库及配套源码分发包，使用说明见[README](../README.md)。
+2026-11-19发布预构建英文手册知识库及配套源码分发包，旧版使用说明见 [v0.4.1 知识库文档](https://github.com/yiyi-tian/RAGent/blob/v0.4.1/docs/rag.md)。
 发布目标为[GitHub Releases](https://github.com/yiyi-tian/RAGent/releases/tag/kb-english-20261119)。
 发布时的配套源码为`ragent-source-20261119.tar.gz`。
 GitHub自动生成的Source code附件对应发布标签指向的既有提交，不随main后续更新。
 
 ## 数据与检索
 
-当前集合为`linux_manual_en_v1`，使用百炼`text-embedding-v4`、1024维和Cosine距离。
-快照2046618624字节，校验值与版本信息以[发布清单](../config/knowledge-base.json)为准。
+发布集合为`linux_manual_en_v1`，使用百炼`text-embedding-v4`、1024维和Cosine距离。
+快照2046618624字节，校验值与版本信息以[旧版发布清单](https://github.com/yiyi-tian/RAGent/blob/v0.4.1/config/knowledge-base.json)为准。
 
 | 数据项 | 数量 |
 |---|---:|
@@ -77,7 +77,7 @@ printf类型、目录列表、加组、kill与awk问题存在有效替代来源�
 跨块`systemctl enable`另行验证，不计入63题。固定摘录不穷尽等价证据，仍有5题未覆盖全部标注。
 早期按命令名过滤只改善来源命中，未改善证据命中，未作为默认策略。
 这些记录对应小集合及旧策略，不是当前英文全量库的质量结论。
-复测所需集合、标注和本机冻结资料见[工具说明](../tools/README.md#知识库评测工具)。
+复测所需集合、标注和本机冻结资料见[旧版工具说明](https://github.com/yiyi-tian/RAGent/blob/v0.4.1/tools/README.md)。
 
 ## CMD与代码检查
 

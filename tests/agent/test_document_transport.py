@@ -7,7 +7,6 @@ import re
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 import uuid
 
 from aiohttp import web
@@ -17,10 +16,10 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from rag.document_import import preview, synchronize
 from rag.document_store import DocumentStore
 from rag.documents import scan_documents
-from rag.manual_import import VectorCache
-from rag.services import Embedding, Qdrant
+from rag.vector_cache import VectorCache
+from rag.services import Embedding
 from ragent.__main__ import create_app
-from ragent.retrieval import AsyncManualRetriever
+from ragent.retrieval import AsyncDocumentRetriever
 from tests.document_fixtures import FixtureEmbedding, pdf_bytes
 
 
@@ -45,7 +44,7 @@ class EvidenceModel:
                 content="",
                 tool_calls=[
                     {
-                        "name": "search_linux_manual",
+                        "name": "search_documents",
                         "args": {"query": query},
                         "id": "controlled-search",
                     }
@@ -58,7 +57,7 @@ class EvidenceModel:
             if heading is not None:
                 reference, source = heading.groups()
             elif query in line:
-                return AIMessage(content=f"依据 {source}：{line}{reference}")
+                return AIMessage(content=f"依据 {source}：{line}【{reference[1:-1]}】")
         return AIMessage(content="检索证据不足。")
 
 
@@ -99,22 +98,9 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         self.documents = DocumentStore(
             url, self.alias, self.embedding.model, self.embedding.base_url
         )
-        self.manual = Qdrant(
-            url, self.alias + "_manual", self.embedding.model, self.embedding.base_url
-        )
         self.addCleanup(self.clean_collections)
-        await asyncio.to_thread(self.prepare)
         embedding = Embedding(self.embedding.base_url, self.embedding.model, "fixture")
-        redis_url = os.environ.get("RAGENT_TEST_REDIS_URL", "")
-        with patch.dict(
-            os.environ,
-            {
-                "RAGENT_RETRIEVAL_REDIS_URL": redis_url,
-                "RAGENT_RETRIEVAL_REDIS_INDEX_VERSION": self.alias,
-                "RAGENT_RETRIEVAL_CACHE_TTL_SECONDS": "60",
-            },
-        ):
-            self.retriever = AsyncManualRetriever(embedding, self.manual, documents=self.documents)
+        self.retriever = AsyncDocumentRetriever(embedding, self.documents)
         self.addAsyncCleanup(self.retriever.close)
         self.backend = TestServer(
             create_app(model=EvidenceModel(), retriever=self.retriever, client_commands=True)
@@ -140,17 +126,6 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         self.port = int(line.strip().rsplit(b":", 1)[1])
 
     def prepare(self):
-        self.manual.ensure_collection(31, create=True)
-        self.manual.upsert(
-            [
-                {
-                    "source": "fixture(1)",
-                    "chunk_id": str(uuid.uuid4()),
-                    "text": "mankey00 manual evidence",
-                }
-            ],
-            self.embedding.embed(["mankey00"]),
-        )
         (self.sources / "guide.pdf").write_bytes(pdf_bytes(["pdfkey00 PDF source fact"]))
         (self.sources / "guide.md").write_text("# 安装\n\nmdkey00 Markdown source fact")
         self.import_documents()
@@ -206,25 +181,34 @@ class DocumentTransportTests(unittest.IsolatedAsyncioTestCase):
         return output.decode()
 
     async def test_pdf_markdown_and_agent_sources(self):
+        empty = await self.client("pdfkey00")
+        self.assertIn("The Linux Command Line", empty)
+        self.assertEqual(self.embedding.calls, [])
+        self.assertIn("The Linux Command Line", await self.client("pdfkey00", "agent"))
+        self.assertEqual(self.embedding.calls, [])
+        await asyncio.to_thread(self.prepare)
         pdf = await self.client("pdfkey00")
         self.assertIn("PDF source fact", pdf)
         self.assertIn("guide.pdf，第1页", pdf)
         markdown = await self.client("mdkey00")
         self.assertIn("Markdown source fact", markdown)
-        self.assertIn("guide.md，安装，行3", markdown)
+        self.assertIn("来源：\n[1] guide.md，安装", markdown)
         agent = await self.client("mdkey00", "agent")
         self.assertIn("Markdown source fact", agent)
         self.assertNotIn("即将执行", agent)
 
     async def test_updated_alias_is_visible_without_restart(self):
+        await asyncio.to_thread(self.prepare)
         self.assertIn("PDF source fact", await self.client("pdfkey00"))
         (self.sources / "guide.pdf").write_bytes(pdf_bytes(["pdfkey00 updated evidence"]))
         await asyncio.to_thread(self.import_documents)
-        shared = self.retriever.shared_cache
-        if shared is not None:
-            self.retriever.manual_cache.clear()
         output = await self.client("pdfkey00")
-        if shared is not None:
-            self.assertEqual(shared.counts["hit"], 1)
         self.assertIn("updated evidence", output)
         self.assertNotIn("PDF source fact", output)
+        for source in self.sources.iterdir():
+            source.unlink()
+        await asyncio.to_thread(self.import_documents)
+        calls = len(self.embedding.calls)
+        empty = await self.client("pdfkey00")
+        self.assertIn("The Linux Command Line", empty)
+        self.assertEqual(len(self.embedding.calls), calls)

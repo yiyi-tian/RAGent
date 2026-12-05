@@ -45,7 +45,7 @@ kind取值为response、error、command_proposal、whitelist_proposal、question
 RAGent 客户端接收单条 JSON 响应，在交互终端逐段显示已收到的完整正文。
 其他调用方可在四种模式请求及工具结果续行中发送
 `Accept: application/x-ndjson` 协商流式响应。固定响应和未启用流式的模型返回单条 JSON。
-需要确认的命令提案和确认前追问继续使用原有 JSON 交互。
+需要确认的命令提案、确认前追问和含知识库证据的回答继续使用单条 JSON。
 
 开始生成正文后，C 服务返回 HTTP 200、`Content-Type: application/x-ndjson`
 和 `Transfer-Encoding: chunked`。每个分块包含一条以换行结尾的 JSON 记录。
@@ -125,14 +125,15 @@ RESPONSE统一包含text字符串和sources数组：
 ```
 
 CHAT、CMD 及固定响应的 sources 为空。RAG 和执行检索的 AGENT 按正文首次引用顺序
-返回有效的检索来源，同一片段只返回一次。正文没有引用时，sources 为空。
+返回有效的检索来源。正文中的 `[1]` 对应 `sources` 的第一项，同一文档的同一页或章节共用编号。
+正文没有有效引用时，sources 为空。
 
 ```json
 {
-  "text": "ls -a 可以显示隐藏文件。[证据1]",
+  "text": "ls -a 可以显示隐藏文件[1]。",
   "sources": [
     {
-      "source": "ls(1)",
+      "source": "guide.pdf，第3页",
       "chunk_id": "chunk-12",
       "text": "-a, --all: do not ignore entries starting with .",
       "score": 0.86
@@ -143,9 +144,8 @@ CHAT、CMD 及固定响应的 sources 为空。RAG 和执行检索的 AGENT 按�
 
 source、chunk_id、text均为字符串，score为有限JSON数值，表示检索相关性，不解释为概率。source使用可展示的文档标识，不暴露服务器私有绝对路径。
 
-PDF/Markdown来源继续使用上述sources结构；source可为带相对路径和定位信息的字符串，
-例如`guide.pdf，第3页`、`guide.md，安装 > 依赖，行12–28`。联合检索默认每库最多5条、共最多10条；
-score为对应来源检索器的分数，两个来源的数值不可直接比较，数组不表示全局相似度排序。
+来源显示文件名和页码或章节，例如 `guide.pdf，第3页`、`guide.md，安装 > 依赖`；
+Markdown 没有章节时显示行号。文档查询最多返回 5 条证据，score 为向量相似度。
 
 在线 Agent 成功响应包含 `actions` 数组，每项含 `tool`、`status`、`summary`
 字符串；status 为 success 或 failed。固定响应可省略 actions。摘要描述实际成功或失败的
@@ -264,7 +264,7 @@ COMMAND_QUESTION使用当前任务ID，示例：
 
 question非空，最多8192字节；command_id必须属于当前pending提案。可带`policy`对象，
 其中level为1至3的整数、risks为数组，仅供模型解释风险，不构成授权。
-服务端保存原提案和令牌，追问使用独立模型上下文，可检索手册及提出查证命令。
+服务端保存原提案和令牌，追问使用独立模型上下文，可检索用户文档及提出查证命令。
 查证仍返回COMMAND_PROPOSAL，并使用新的续行令牌；原令牌在查证期间不能提交结果。
 查证命令复用客户端策略：只读观察直接执行，其余按会话权限确认；辅助操作完成不批准原命令。
 同一提案中若已有前序命令执行，COMMAND_QUESTION可带`completed`结果前缀，必须与目标前的命令ID顺序一致，

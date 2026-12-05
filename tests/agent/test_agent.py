@@ -19,7 +19,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_mock_uses_question_after_system_instruction(self):
         response = await MockModel().ainvoke(
             [SystemMessage(content="工作区规则"), HumanMessage(content="如何使用epoll")],
-            ["search_linux_manual"],
+            ["search_documents"],
         )
         self.assertEqual(response.tool_calls[0]["args"]["query"], "如何使用epoll")
 
@@ -138,7 +138,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         for index in range(2):
             calls.append(
-                {"name": "search_linux_manual", "args": {"query": "测试"}, "id": str(index)}
+                {"name": "search_documents", "args": {"query": "测试"}, "id": str(index)}
             )
         model = Script([AIMessage(content="", tool_calls=calls), AIMessage(content="结束")])
         task = asyncio.create_task(answer("测试", "agent", model, retriever=retrieve))
