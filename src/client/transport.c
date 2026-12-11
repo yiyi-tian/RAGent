@@ -142,7 +142,6 @@ failure:
 
 void client_transport_close(ClientTransport *transport)
 {
-    frame_destroy(&transport->deferred);
     if (transport->socket_fd >= 0) {
         close(transport->socket_fd);
     }
@@ -285,14 +284,7 @@ int client_transport_exchange(ClientTransport *transport, MessageType type, cons
     while (true) {
         Frame response = {0};
         const char *decode_error = NULL;
-        int decoded;
-        if (transport->deferred.body != NULL) {
-            response = transport->deferred;
-            memset(&transport->deferred, 0, sizeof(transport->deferred));
-            decoded = 1;
-        } else {
-            decoded = frame_decoder_next(&transport->decoder, &response, &decode_error);
-        }
+        int decoded = frame_decoder_next(&transport->decoder, &response, &decode_error);
         if (decoded < 0) {
             transport->progress(transport->progress_context, NULL);
             fprintf(

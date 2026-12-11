@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "server/worker_pool.h"
-#include "server/agent_http.h"
+#include "server/worker_pool_internal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -46,47 +46,7 @@ void worker_lifetime_release(WorkerLifetime *lifetime)
     }
 }
 
-typedef struct {
-    WorkItem item;
-    uint64_t enqueued_ns;
-} QueuedTask;
-
-typedef struct {
-    QueuedTask task;
-    WorkerPool *pool;
-    uint64_t started_ns;
-    AgentHttpTransfer *transfer;
-    bool ready;
-} TransferSlot;
-
-struct WorkerPool {
-    pthread_mutex_t mutex;
-    pthread_cond_t tasks_ready;
-    pthread_cond_t result_space;
-    pthread_t *threads;
-    CURLM *multi;
-    TransferSlot *slots;
-    unsigned slot_count;
-    unsigned started;
-    QueuedTask *tasks;
-    size_t task_capacity;
-    size_t task_head;
-    size_t task_count;
-    WorkItem *results;
-    size_t result_capacity;
-    size_t result_head;
-    size_t result_count;
-    bool stopping;
-    size_t active_count;
-    unsigned timeout_ms;
-    unsigned queue_timeout_ms;
-#ifdef RAGENT_TESTING
-    unsigned waiting_results;
-#endif
-    int event_fd;
-};
-
-static uint64_t monotonic_ns(void)
+uint64_t pool_monotonic_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -101,7 +61,7 @@ static void log_task_event(const WorkItem *item, const char *event)
         fprintf(stderr, "[TASK] conn=%llu req=%llu event=%s ns=%llu\n",
                 (unsigned long long)item->connection_id,
                 (unsigned long long)item->frame.request_id,
-                event, (unsigned long long)monotonic_ns());
+                event, (unsigned long long)pool_monotonic_ns());
     }
 }
 
@@ -126,7 +86,7 @@ void worker_pool_wake(WorkerPool *pool)
     }
 }
 
-static int take_task(WorkerPool *pool, QueuedTask *task, bool wait)
+int pool_take_task(WorkerPool *pool, QueuedTask *task, bool wait)
 {
     pthread_mutex_lock(&pool->mutex);
     while (wait && !pool->stopping && pool->task_count == 0) {
@@ -148,7 +108,7 @@ static int take_task(WorkerPool *pool, QueuedTask *task, bool wait)
     return 1;
 }
 
-static void discard_task(WorkerPool *pool, WorkItem *item)
+void pool_discard_task(WorkerPool *pool, WorkItem *item)
 {
     log_task_event(item, "discarded");
     fprintf(stderr, "[INFO] conn=%llu req=%llu stage=discard reason=disconnect\n",
@@ -162,8 +122,8 @@ static void discard_task(WorkerPool *pool, WorkItem *item)
 }
 
 /* 计算从入队起生效的预算；已过期的任务不会加入 multi。 */
-static int prepare_task(WorkerPool *pool, QueuedTask *task, uint64_t dispatched_ns,
-                        uint64_t started_ns, AgentHttpTransfer **transfer, Frame *response)
+int pool_task_budget(WorkerPool *pool, QueuedTask *task, uint64_t dispatched_ns,
+                        uint64_t started_ns, unsigned *remaining_ms, Frame *response)
 {
     uint64_t enqueued_ns = task->enqueued_ns;
     const Frame *request = &task->item.frame;
@@ -181,14 +141,11 @@ static int prepare_task(WorkerPool *pool, QueuedTask *task, uint64_t dispatched_
         return frame_make_error(request->request_id, "UPSTREAM_TIMEOUT",
                                 "请求排队后已超过时限，未执行", response);
     }
-    if (pool->multi == NULL) {
-        return handle_fixed_request(request, response);
-    }
-    unsigned remaining_ms = pool->timeout_ms - (unsigned)elapsed_ms;
-    return agent_http_prepare(request, remaining_ms, transfer, response);
+    *remaining_ms = pool->timeout_ms - (unsigned)elapsed_ms;
+    return 1;
 }
 
-static void complete_task(WorkerPool *pool, QueuedTask *task, uint64_t started_ns,
+void pool_complete_task(WorkerPool *pool, QueuedTask *task, uint64_t started_ns,
                           Frame *response, int status)
 {
     WorkItem *item = &task->item;
@@ -206,7 +163,7 @@ static void complete_task(WorkerPool *pool, QueuedTask *task, uint64_t started_n
                 (unsigned long long)item->connection_id,
                 (unsigned long long)item->frame.request_id,
                 (started_ns - task->enqueued_ns) / 1000000.0,
-                (monotonic_ns() - started_ns) / 1000000.0, queued, active, results);
+                (pool_monotonic_ns() - started_ns) / 1000000.0, queued, active, results);
     }
     uint64_t request_id = item->frame.request_id;
     frame_destroy(&item->frame);
@@ -220,7 +177,7 @@ static void complete_task(WorkerPool *pool, QueuedTask *task, uint64_t started_n
 }
 
 /* 0 表示结果队列已满，multi 将结果暂存于原槽位，继续驱动其他连接。 */
-static int publish_result(WorkerPool *pool, WorkItem *item, bool wait)
+int pool_publish_result(WorkerPool *pool, WorkItem *item, bool wait)
 {
     pthread_mutex_lock(&pool->mutex);
     while (wait && !pool->stopping && pool->result_count == pool->result_capacity) {
@@ -249,7 +206,7 @@ static int publish_result(WorkerPool *pool, WorkItem *item, bool wait)
 }
 
 #ifdef RAGENT_TESTING
-static void delay_test_request(uint64_t request_id)
+void pool_delay_test_request(uint64_t request_id)
 {
     const char *delay_text = getenv("RAGENT_TEST_DELAY_MS");
     if (delay_text != NULL &&
@@ -272,200 +229,27 @@ static void *worker_main(void *argument)
 {
     WorkerPool *pool = argument;
     QueuedTask task;
-    while (take_task(pool, &task, true) == 1) {
-        uint64_t dispatched_ns = monotonic_ns();
+    while (pool_take_task(pool, &task, true) == 1) {
+        uint64_t dispatched_ns = pool_monotonic_ns();
 #ifdef RAGENT_TESTING
-        delay_test_request(task.item.frame.request_id);
+        pool_delay_test_request(task.item.frame.request_id);
 #endif
         if (worker_lifetime_cancelled(task.item.lifetime)) {
-            discard_task(pool, &task.item);
+            pool_discard_task(pool, &task.item);
             continue;
         }
-        uint64_t started_ns = monotonic_ns();
+        uint64_t started_ns = pool_monotonic_ns();
         Frame response = {0};
-        int status = prepare_task(pool, &task, dispatched_ns, started_ns, NULL, &response);
-        complete_task(pool, &task, started_ns, &response, status);
-        if (publish_result(pool, &task.item, true) < 0) {
+        unsigned remaining_ms;
+        int status = pool_task_budget(pool, &task, dispatched_ns, started_ns,
+                                      &remaining_ms, &response);
+        if (status == 1) {
+            status = handle_fixed_request(&task.item.frame, &response);
+        }
+        pool_complete_task(pool, &task, started_ns, &response, status);
+        if (pool_publish_result(pool, &task.item, true) < 0) {
             frame_destroy(&task.item.frame);
             break;
-        }
-    }
-    return NULL;
-}
-
-static void remove_transfer(WorkerPool *pool, TransferSlot *slot)
-{
-    curl_multi_remove_handle(pool->multi, agent_http_handle(slot->transfer));
-    agent_http_destroy(slot->transfer);
-    slot->transfer = NULL;
-}
-
-static void finish_transfer(WorkerPool *pool, TransferSlot *slot, CURLcode result)
-{
-    Frame response = {0};
-    int status = agent_http_complete(slot->transfer, &slot->task.item.frame, result, &response);
-    remove_transfer(pool, slot);
-    complete_task(pool, &slot->task, slot->started_ns, &response, status);
-    slot->ready = true;
-}
-
-static int publish_delta(void *context, const unsigned char *data, size_t length)
-{
-    TransferSlot *slot = context;
-    if (worker_lifetime_cancelled(slot->task.item.lifetime)) {
-        return -1;
-    }
-    unsigned char *copy = malloc(length);
-    if (copy == NULL) {
-        return -1;
-    }
-    memcpy(copy, data, length);
-    WorkItem item = {
-        .connection_id = slot->task.item.connection_id,
-        .frame = {
-            .type = MESSAGE_TEXT_DELTA,
-            .request_id = slot->task.item.frame.request_id,
-            .body = copy,
-            .body_length = length,
-        },
-    };
-    if (publish_result(slot->pool, &item, false) != 1) {
-        frame_destroy(&item.frame);
-        return -1;
-    }
-    return 0;
-}
-
-static void submit_transfer(WorkerPool *pool, TransferSlot *slot)
-{
-    uint64_t dispatched_ns = monotonic_ns();
-#ifdef RAGENT_TESTING
-    delay_test_request(slot->task.item.frame.request_id);
-#endif
-    slot->started_ns = monotonic_ns();
-    Frame response = {0};
-    int status = prepare_task(pool, &slot->task, dispatched_ns, slot->started_ns,
-                              &slot->transfer, &response);
-    if (status == 1) {
-        if (slot->task.item.frame.stream) {
-            slot->pool = pool;
-            agent_http_set_stream(slot->transfer, publish_delta, slot);
-        }
-        CURL *handle = agent_http_handle(slot->transfer);
-        curl_easy_setopt(handle, CURLOPT_PRIVATE, slot);
-        CURLMcode added = curl_multi_add_handle(pool->multi, handle);
-        if (added == CURLM_OK) {
-            return;
-        }
-        fprintf(stderr, "加入上游传输失败: %s\n", curl_multi_strerror(added));
-        agent_http_destroy(slot->transfer);
-        slot->transfer = NULL;
-        status = -1;
-    }
-    complete_task(pool, &slot->task, slot->started_ns, &response, status);
-    slot->ready = true;
-}
-
-static bool advance_slots(WorkerPool *pool)
-{
-    bool may_dispatch = true;
-    for (unsigned i = 0; i < pool->slot_count; ++i) {
-        TransferSlot *slot = &pool->slots[i];
-        if (slot->transfer != NULL &&
-            worker_lifetime_cancelled(slot->task.item.lifetime)) {
-            remove_transfer(pool, slot);
-            discard_task(pool, &slot->task.item);
-        }
-        if (slot->ready) {
-            int published = publish_result(pool, &slot->task.item, false);
-            if (published < 0) {
-                return false;
-            }
-            slot->ready = published == 0;
-        }
-        if (may_dispatch && slot->transfer == NULL && !slot->ready) {
-            int taken = take_task(pool, &slot->task, false);
-            if (taken < 0) {
-                return false;
-            }
-            may_dispatch = taken == 1;
-            if (may_dispatch) {
-                if (worker_lifetime_cancelled(slot->task.item.lifetime)) {
-                    discard_task(pool, &slot->task.item);
-                } else {
-                    submit_transfer(pool, slot);
-                }
-            }
-        }
-    }
-    pthread_mutex_lock(&pool->mutex);
-    bool working = !pool->stopping;
-    pthread_mutex_unlock(&pool->mutex);
-    return working;
-}
-
-static void *multi_main(void *argument)
-{
-    WorkerPool *pool = argument;
-    while (advance_slots(pool)) {
-        int running;
-        CURLMcode status = curl_multi_perform(pool->multi, &running);
-        int pending;
-        CURLMsg *message;
-        bool completed = false;
-        while ((message = curl_multi_info_read(pool->multi, &pending)) != NULL) {
-            if (message->msg == CURLMSG_DONE) {
-                char *context = NULL;
-                curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &context);
-                TransferSlot *slot = (TransferSlot *)context;
-                finish_transfer(pool, slot, message->data.result);
-                completed = true;
-            }
-        }
-        if (status != CURLM_OK) {
-            fprintf(stderr, "推进上游传输失败: %s\n", curl_multi_strerror(status));
-            for (unsigned i = 0; i < pool->slot_count; ++i) {
-                if (pool->slots[i].transfer != NULL) {
-                    finish_transfer(pool, &pool->slots[i], CURLE_FAILED_INIT);
-                }
-            }
-            continue;
-        }
-        if (completed) {
-            continue;
-        }
-        pthread_mutex_lock(&pool->mutex);
-        bool can_publish = pool->result_count < pool->result_capacity;
-        bool queued = pool->task_count != 0;
-        pthread_mutex_unlock(&pool->mutex);
-        bool immediate = false;
-        for (unsigned i = 0; i < pool->slot_count; ++i) {
-            const TransferSlot *slot = &pool->slots[i];
-            if ((slot->ready && can_publish) ||
-                (slot->transfer == NULL && !slot->ready && queued)) {
-                immediate = true;
-                break;
-            }
-        }
-        if (!immediate) {
-            status = curl_multi_poll(pool->multi, NULL, 0, 1000, NULL);
-            if (status != CURLM_OK) {
-                fprintf(stderr, "等待上游传输失败: %s\n", curl_multi_strerror(status));
-                struct timespec pause = {.tv_nsec = 10000000};
-                while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {
-                }
-            }
-        }
-    }
-    for (unsigned i = 0; i < pool->slot_count; ++i) {
-        TransferSlot *slot = &pool->slots[i];
-        if (slot->transfer != NULL) {
-            remove_transfer(pool, slot);
-            frame_destroy(&slot->task.item.frame);
-            worker_lifetime_release(slot->task.item.lifetime);
-            --pool->active_count;
-        } else if (slot->ready) {
-            frame_destroy(&slot->task.item.frame);
         }
     }
     return NULL;
@@ -510,7 +294,7 @@ WorkerPool *worker_pool_create(unsigned threads, unsigned task_capacity, unsigne
     if (!pool->threads || !pool->tasks || !pool->results || pool->event_fd < 0) {
         goto fail_ready;
     }
-    void *(*entry)(void *) = pool->multi == NULL ? worker_main : multi_main;
+    void *(*entry)(void *) = pool->multi == NULL ? worker_main : upstream_worker_main;
     for (; pool->started < thread_count; ++pool->started) {
         if (pthread_create(&pool->threads[pool->started], NULL, entry, pool) != 0) {
             goto fail_ready;
@@ -542,7 +326,7 @@ bool worker_pool_submit(WorkerPool *pool, WorkItem *item)
         return false;
     }
     size_t tail = (pool->task_head + pool->task_count) % pool->task_capacity;
-    pool->tasks[tail].enqueued_ns = monotonic_ns();
+    pool->tasks[tail].enqueued_ns = pool_monotonic_ns();
     if (item->lifetime != NULL) {
         atomic_fetch_add(&item->lifetime->references, 1);
     }
@@ -568,7 +352,7 @@ int worker_pool_expire(WorkerPool *pool, WorkItem *item, int *wait_ms)
         return 0;
     }
     QueuedTask *head = &pool->tasks[pool->task_head];
-    uint64_t now = monotonic_ns();
+    uint64_t now = pool_monotonic_ns();
     uint64_t budget_ns = (uint64_t)pool->queue_timeout_ms * 1000000ULL;
     if (now == 0 || head->enqueued_ns == 0) {
         pthread_mutex_unlock(&pool->mutex);

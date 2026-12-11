@@ -230,7 +230,7 @@ static int process_frame(Server *server, uint64_t connection_id, Connection *con
 {
     bool continuation = agent_http_tasks_enabled() &&
         (request->type == MESSAGE_COMMAND_RESULT || request->type == MESSAGE_TASK_CANCEL ||
-         request->type == MESSAGE_TASK_HEARTBEAT || request->type == MESSAGE_COMMAND_QUESTION);
+         request->type == MESSAGE_TASK_HEARTBEAT);
     if (request->request_id == 0) {
         if (connection->last_request_id == UINT64_MAX) {
             errno = EPROTO;

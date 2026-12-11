@@ -334,6 +334,11 @@ class Embedding:
         return ordered_vectors
 
 
+def qdrant_headers() -> dict[str, str]:
+    key = os.environ.get("RAGENT_QDRANT_API_KEY")
+    return {"api-key": key} if key else {}
+
+
 class Qdrant:
     def __init__(
         self, base_url, collection, model, embedding_url, timeout: float = 20
@@ -361,9 +366,7 @@ class Qdrant:
 
     def _call(self, method, path="", data=None, allow_missing=False, timeout=None):
         """仅 allow_missing=True 时允许集合不存在并返回 None；其他失败抛出 ServiceError。"""
-        headers = {}
-        if os.environ.get("RAGENT_QDRANT_API_KEY"):
-            headers["api-key"] = os.environ["RAGENT_QDRANT_API_KEY"]
+        headers = qdrant_headers()
         result = request_json(
             method,
             self.url + path,

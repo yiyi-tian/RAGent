@@ -5,6 +5,14 @@
 
 int main(void)
 {
+    assert(policy_workspace_reserved("/home"));
+    assert(!policy_workspace_reserved("/home/cheese/project"));
+    assert(!policy_workspace_reserved("/tmp/project"));
+    assert(policy_workspace_reserved("/etc/ssh"));
+    assert(!policy_workspace_reserved("/etc-backup"));
+    assert(policy_workspace_reserved("/boot/grub"));
+    assert(policy_workspace_reserved("/root/project"));
+
     struct {
         const char *command;
         int level;

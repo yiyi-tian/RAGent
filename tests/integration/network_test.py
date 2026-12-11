@@ -212,6 +212,10 @@ os.execv(sys.argv[1], sys.argv[1:])
 
         base = b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\n"
         cases = [
+            (
+                b"POST /v1/tasks/1/question HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                404,
+            ),
             (b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", 404),
             (b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
             (b"get /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
@@ -380,11 +384,6 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertIn("agent>", result.stdout)
         self.assertIn("chat>", result.stdout)
         self.assertIn("服务连接   : 正常", result.stdout)
-
-    def test_agent_is_default_repl_mode(self):
-        result = self.client(input="问题直接发给Agent\n/exit\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("server received: 问题直接发给Agent", result.stdout)
 
     def test_client_usage_errors(self):
         for args in (

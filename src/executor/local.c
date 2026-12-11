@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,12 +33,80 @@ static json_object *result(const char *status, const char *text, const char *eff
     return value;
 }
 
+static json_object *policy_denial(const char *command, const char *reason, json_object *policy)
+{
+    char detail[2048];
+    snprintf(detail, sizeof(detail), "%s", reason);
+    json_object *operand = policy == NULL ? NULL : json_object_object_get(policy, "denial_operand");
+    if (operand != NULL) {
+        size_t length = (size_t)json_object_get_string_len(operand);
+        size_t shown = length > 256 ? 256 : length;
+        char *text = terminal_text((const unsigned char *)json_object_get_string(operand), shown);
+        if (text != NULL) {
+            snprintf(detail, sizeof(detail), "%s\n命中操作数：%s%s", reason, text,
+                shown < length ? "…" : "");
+            free(text);
+        }
+    }
+    fputs("本地策略拦截的命令：\n", stderr);
+    terminal_command_write(stderr, (const unsigned char *)command, strlen(command));
+    fprintf(stderr, "\n%s\n", detail);
+    fflush(stderr);
+    json_object *error = result("failed", detail, "none");
+    json_object_object_add(error, "code", json_object_new_string("COMMAND_NOT_ALLOWED"));
+    return error;
+}
+
+/* 固定对象身份后再询问。仅接受工具目录或普通用户文件，不跟随任何符号链接。 */
+static int open_external_operand(const char *path, bool list)
+{
+    struct passwd *user = getpwuid(getuid());
+    if (user == NULL || path[0] != '/' || path[strlen(path) - 1] == '/' ||
+        strpbrk(path, "=\r\n\t") != NULL || strstr(path, "//") != NULL ||
+        strstr(path, "/.") != NULL || policy_protected_path(path)) {
+        return -1;
+    }
+    const char *roots[] = {
+        user->pw_dir,
+        "/tmp",
+        "/usr",
+        "/opt",
+    };
+    int fd = -1;
+    for (size_t index = 0; index < sizeof(roots) / sizeof(roots[0]); ++index) {
+        size_t length = strlen(roots[index]);
+        if (strncmp(path, roots[index], length) != 0 || path[length] != '/') {
+            continue;
+        }
+        int base = open(roots[index], O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (base < 0) {
+            return -1;
+        }
+        struct open_how how = {
+            .flags = O_PATH | O_CLOEXEC,
+            .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
+        };
+        fd = syscall(SYS_openat2, base, path + length + 1, &how, sizeof(how));
+        close(base);
+        break;
+    }
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0 ||
+        (list ? !S_ISDIR(info.st_mode) : !S_ISREG(info.st_mode) || info.st_nlink != 1)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 typedef struct {
     const char *command;
     json_object *policy;
-    bool checking;
     bool management;
-    LocalQuestion question;
+    bool *task_grant;
     LocalInputWait input_wait;
     void *context;
     int64_t deadline;
@@ -45,10 +114,13 @@ typedef struct {
 
 static bool show_command(const CommandApproval *approval)
 {
-    fputs(approval->checking ? "查证操作（原命令仍待确认）：\n" : "即将执行：\n", stderr);
+    fputs("即将执行：\n", stderr);
     if (terminal_command_write(stderr, (const unsigned char *)approval->command,
             strlen(approval->command)) < 0) {
         return false;
+    }
+    if (json_object_get_boolean(json_object_object_get(approval->policy, "external_read"))) {
+        return fputc('\n', stderr) != EOF;
     }
     int level = json_object_get_int(json_object_object_get(approval->policy, "level"));
     const char *risk = "高";
@@ -131,8 +203,9 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
         const char *prompt = "是否执行？[y/N]（输入后按回车） ";
         if (approval->management) {
             prompt = "是否修改白名单？[y/N]（输入后按回车） ";
-        } else if (approval->question != NULL) {
-            prompt = "是否执行？[y/N/? 追问]（输入后按回车） ";
+        }
+        if (approval->task_grant != NULL) {
+            prompt = "是否执行？[y/N/task]（task 授权本任务后续断网容器编辑和运行） ";
         }
         fputs(prompt, stderr);
         if (fflush(stderr) != 0) {
@@ -161,14 +234,9 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
                 start[index] = (char)tolower((unsigned char)start[index]);
             }
         }
-        if (strcmp(start, "?") == 0 && approval->question != NULL) {
-            if (!approval->question(approval->context, approval->policy)) {
-                return false;
-            }
-            if (!show_command(approval)) {
-                return false;
-            }
-            continue;
+        if (approval->task_grant != NULL && strcmp(start, "task") == 0) {
+            *approval->task_grant = true;
+            return true;
         }
         if (strcmp(start, "y") == 0 || strcmp(start, "yes") == 0 || strcmp(start, "是") == 0) {
             return true;
@@ -177,8 +245,11 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
             || strcmp(start, "否") == 0) {
             return false;
         }
-        fputs(approval->question == NULL ? "请输入y/yes/是或n/no/否。\n" :
-            "请输入y/yes/是、n/no/否或?追问。\n", stderr);
+        if (approval->task_grant != NULL) {
+            fputs("请输入y/yes/是执行一次，task 授权本任务，或 n/no/否取消。\n", stderr);
+        } else {
+            fputs("请输入y/yes/是或n/no/否。\n", stderr);
+        }
     }
     return false;
 }
@@ -244,10 +315,11 @@ static int execution_slot(
     return -1;
 }
 
-json_object *local_command(const char *command, int workspace, const char *cwd, bool checking,
-    bool require_confirmation,
-    const char *observer, const char *socket, LocalCommandOutput output, LocalTaskReady ready,
-    LocalQuestion question, LocalInputWait input_wait,
+json_object *local_command(const char *command, int workspace, const char *cwd,
+    bool require_confirmation, bool *task_grant, bool network_requested,
+    const char *resource,
+    const char *observer, LocalCommandOutput output, LocalTaskReady ready,
+    LocalInputWait input_wait,
     CommandMonitor monitor, void *context,
     const volatile sig_atomic_t *cancelled)
 {
@@ -257,6 +329,9 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
     };
     int directory = (int)syscall(SYS_openat2, workspace, cwd, &how, sizeof(how));
     if (directory < 0) {
+        if (errno == EXDEV || errno == ELOOP) {
+            return policy_denial(command, "工作目录超出授权工作区，未执行", NULL);
+        }
         return result("failed", "工作目录不存在或超出授权工作区，未执行", "none");
     }
     close(directory);
@@ -270,39 +345,61 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
     resolved[length] = '\0';
     observer_whitelist_reload();
     ObserverWhitelist whitelist = *observer_whitelist_current();
-    json_object *policy = command_policy(command);
+    json_object *policy = command_workspace_policy(command, workspace, resolved, cwd);
     json_object *denial = json_object_object_get(policy, "denial_reason");
-    if (denial != NULL || *cancelled) {
-        json_object *error = result("failed",
-            denial == NULL ? "任务已取消，未执行" : json_object_get_string(denial), "none");
-        json_object_put(policy);
-        return error;
-    }
-    if (ready != NULL && !ready(context)) {
-        json_object_put(policy);
-        return result("cancelled", "任务已过期或连接失效，未执行", "none");
-    }
+    bool external = json_object_get_boolean(json_object_object_get(policy, "external_read"));
+    bool list = false;
+    bool mount_directory = resource != NULL && *resource != '\0';
+    int operand_fd = -1;
+    json_object *early_result;
     int level = json_object_get_int(json_object_object_get(policy, "level"));
-    bool needs_confirmation = json_object_get_boolean(
-        json_object_object_get(policy, "force_confirmation")) ||
-        (require_confirmation && level != 1 &&
-         json_object_object_get(policy, "direct_argv") == NULL);
+    bool exact = json_object_object_get(policy, "direct_argv") != NULL;
+    bool forced = json_object_get_boolean(json_object_object_get(policy, "force_confirmation"));
+    if (external && !mount_directory) {
+        json_object *argv = json_object_object_get(policy, "static_argv");
+        list = strcmp(json_object_get_string(json_object_array_get_idx(argv, 0)), "ls") == 0;
+        const char *operand = json_object_get_string(json_object_array_get_idx(argv, 1));
+        operand_fd = open_external_operand(operand, list);
+    }
+    if (denial != NULL && operand_fd < 0) {
+        early_result = policy_denial(command, json_object_get_string(denial), policy);
+        goto stop;
+    }
+    if (*cancelled || (ready != NULL && !ready(context))) {
+        early_result = result("cancelled", "任务已取消或连接失效，未执行", "none");
+        goto stop;
+    }
+    if (mount_directory) {
+        if (level != 1 && !exact && policy_tool_directory(resource)) {
+            operand_fd = open_external_operand(resource, true);
+        }
+        if (operand_fd < 0) {
+            early_result = policy_denial(command, "只读挂载需要独立的容器命令及实际安装目录", NULL);
+            goto stop;
+        }
+    }
+    if (network_requested && (external || level == 1 || exact)) {
+        early_result = policy_denial(command, "观察和精确放行操作不能申请网络", NULL);
+        goto stop;
+    }
+    bool network = network_requested;
+    bool expanded = external || network || mount_directory;
+    bool needs_confirmation = require_confirmation &&
+        (expanded || forced || (!*task_grant && level != 1 && !exact));
     char image[72];
     if (needs_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
-        json_object_put(policy);
-        json_object *value = result("cancelled", "需要交互确认，命令未执行", "none");
-        json_object_object_add(value, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
-        return value;
+        early_result = result("cancelled", "需要交互确认，命令未执行", "none");
+        json_object_object_add(early_result, "code", json_object_new_string("CONFIRMATION_REQUIRED"));
+        goto stop;
     }
-    if (level != 1 && !container_resolve_image(socket, image, monitor, context, cancelled)) {
-        json_object_put(policy);
-        return result("failed", "命令运行环境不可用，未执行", "none");
+    if (!external && level != 1 && !container_resolve_image(image, monitor, context, cancelled)) {
+        early_result = result("failed", "命令运行环境不可用，未执行", "none");
+        goto stop;
     }
     CommandApproval approval = {
         .command = command,
+        .task_grant = !expanded && !forced ? task_grant : NULL,
         .policy = policy,
-        .checking = checking,
-        .question = question,
         .input_wait = input_wait,
         .context = context,
         .deadline = command_now_ms() + 900000,
@@ -311,6 +408,19 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         input_wait(context, true);
     }
     bool approved = show_command(&approval);
+    if (network) {
+        fputs("本次命令申请整个容器联网，可向外部发送可读数据。授权仅限本条命令。\n", stderr);
+    }
+    if (mount_directory) {
+        fputs("申请本条命令只读挂载宿主机目录，容器可访问其内容：", stderr);
+        approved = approved && terminal_write(stderr,
+            (const unsigned char *)resource, strlen(resource)) == 0;
+        fputc('\n', stderr);
+    }
+    if (external) {
+        fputs(list ? "申请一次列出外部目录的直接条目，名称将返回给模型。\n" :
+            "申请一次读取外部普通文件，正文将返回给模型。\n", stderr);
+    }
     if (approved && needs_confirmation) {
         approved = confirm(&approval, cancelled);
     }
@@ -318,28 +428,38 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         input_wait(context, false);
     }
     if (!approved || *cancelled || (ready != NULL && !ready(context))) {
-        json_object_put(policy);
-        return result("cancelled", "已取消，本次命令未执行。", "none");
+        early_result = result("cancelled", "已取消，本次命令未执行。", "none");
+        goto stop;
     }
     observer_whitelist_reload();
     const ObserverWhitelist *latest = observer_whitelist_current();
     if (!latest->valid || latest->enabled != whitelist.enabled ||
         latest->revision != whitelist.revision) {
-        json_object_put(policy);
-        return result("failed", "确认期间白名单已变化，请重新提出命令；未执行", "none");
+        early_result = result("failed", "确认期间白名单已变化，请重新提出命令；未执行", "none");
+        goto stop;
     }
-    json_object_put(policy);
-    unsigned timeout_ms = level == 1 ? COMMAND_OBSERVE_TIMEOUT_MS : COMMAND_CONTAINER_TIMEOUT_MS;
+    unsigned timeout_ms = external || level == 1 ?
+        COMMAND_OBSERVE_TIMEOUT_MS : COMMAND_CONTAINER_TIMEOUT_MS;
     int64_t deadline = command_now_ms() + timeout_ms;
     int slot = execution_slot(deadline, monitor, context, cancelled);
     if (slot < 0) {
-        return result("failed", "本机执行槽已满、等待超时或任务取消，未执行", "none");
+        early_result = result("failed", "本机执行槽已满、等待超时或任务取消，未执行", "none");
+        goto stop;
     }
+    json_object_put(policy);
     CommandResult captured;
     bool invoked = false;
     bool cleanup_failed = false;
     int status;
-    if (level == 1) {
+    if (external) {
+        char *list_argv[] = {"ls", "-1", "--", "/proc/self/fd/3/", NULL};
+        char *read_argv[] = {"cat", "--", "/proc/self/fd/3", NULL};
+        status = command_capture_monitored(list ? "/usr/bin/ls" : "/usr/bin/cat",
+            list ? list_argv : read_argv, NULL, 0, COMMAND_OUTPUT_LIMIT,
+            command_time_left(deadline, timeout_ms), operand_fd, monitor, context,
+            cancelled, &captured);
+        close(operand_fd);
+    } else if (level == 1) {
         json_object *request = json_object_new_object();
         json_object_object_add(request, "command", json_object_new_string(command));
         json_object_object_add(request, "workspace", json_object_new_string(resolved));
@@ -352,8 +472,11 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         json_object_put(request);
     } else {
         ContainerResult outcome;
-        status = container_command(command, workspace, cwd, socket, image, deadline, monitor,
+        status = container_command(command, workspace, cwd, image, network, operand_fd, deadline, monitor,
             context, cancelled, &outcome);
+        if (operand_fd >= 0) {
+            close(operand_fd);
+        }
         captured = outcome.command;
         invoked = outcome.invoked;
         cleanup_failed = outcome.cleanup_failed;
@@ -399,4 +522,11 @@ json_object *local_command(const char *command, int workspace, const char *cwd, 
         output(context, &captured);
     }
     return value;
+
+stop:
+    if (operand_fd >= 0) {
+        close(operand_fd);
+    }
+    json_object_put(policy);
+    return early_result;
 }

@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "executor/observe.h"
 #include "executor/command.h"
-#include "executor/policy.h"
+#include "executor/policy_tree.h"
 #include "executor/whitelist.h"
 
 #include <dirent.h>
@@ -25,9 +25,6 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <tree_sitter/api.h>
-
-extern const TSLanguage *tree_sitter_bash(void);
 
 static const char *relative_cwd = ".";
 static bool has_glob(TSNode argument, const char *source);
@@ -92,11 +89,11 @@ static int allow_tree(int rules, int directory, unsigned depth)
     return status;
 }
 
-/* 先由openat2固定工作区内的对象，再检查链接解析后的相对路径，防止别名绕过敏感名。 */
-static int allow_operand(int rules, int root, const char *operand)
+static int open_workspace_operand(int root, const char *operand)
 {
-    if (*operand == '\0' || *operand == '/') {
-        return 0;
+    if (*operand == '/') {
+        errno = EXDEV;
+        return -1;
     }
     char path[8192];
     if (snprintf(path, sizeof(path), "%s/%s", relative_cwd, operand) >= (int)sizeof(path)) {
@@ -107,7 +104,19 @@ static int allow_operand(int rules, int root, const char *operand)
         .flags = O_PATH | O_CLOEXEC,
         .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
     };
-    int file = (int)syscall(SYS_openat2, root, path, &how, sizeof(how));
+    return (int)syscall(SYS_openat2, root, path, &how, sizeof(how));
+}
+
+/* 先由openat2固定工作区内的对象，再检查链接解析后的相对路径，防止别名绕过敏感名。 */
+static int allow_operand(int rules, int root, const char *operand)
+{
+    if (*operand == '\0' || *operand == '/') {
+        return 0;
+    }
+    int file = open_workspace_operand(root, operand);
+    if (file < 0 && errno == ENAMETOOLONG) {
+        return -1;
+    }
     if (file < 0) {
         /* argv还包含模式和数字等非路径参数；不存在的操作数由原程序报告。 */
         return 0;
@@ -411,10 +420,12 @@ static int wait_child(pid_t pid)
     return 128 + WTERMSIG(status);
 }
 
-static int execute_node(TSNode node, const char *source, int root, unsigned depth);
+static int execute_node(TSNode node, const char *source, int root,
+    json_object *programs, unsigned depth);
 
 static int start_child(
-    TSNode node, const char *source, int root, int input, int output, unsigned depth, pid_t *pid)
+    TSNode node, const char *source, int root, json_object *programs, int input, int output,
+    unsigned depth, pid_t *pid)
 {
     pid_t parent = getpid();
     *pid = fork();
@@ -433,12 +444,12 @@ static int start_child(
         if (output > STDERR_FILENO && output != input) {
             close(output);
         }
-        _exit(execute_node(node, source, root, depth + 1));
+        _exit(execute_node(node, source, root, programs, depth + 1));
     }
     return 0;
 }
 
-/* 引号处理复用策略模块产生的argv，执行时仍重新分析整条原文。 */
+/* 只展开未被引号或反斜杠保护的通配符。 */
 static bool has_glob(TSNode argument, const char *source)
 {
     if (strcmp(ts_node_type(argument), "word") != 0) {
@@ -465,21 +476,7 @@ static int append_argument(char *argv[256], size_t *used, const char *word, int 
     candidate = candidate == NULL ? word : candidate + 1;
     // 文件操作数的链接解析由openat2限定；Landlock仍负责实际读取时的权限。
     if (*candidate != '-' && *candidate != '\0') {
-        struct open_how how = {
-            .flags = O_PATH | O_CLOEXEC,
-            .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
-        };
-        char relative[8192];
-        if (snprintf(relative, sizeof(relative), "%s/%s", relative_cwd, candidate)
-            >= (int)sizeof(relative)) {
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-        if (*candidate == '/') {
-            errno = EXDEV;
-            return -1;
-        }
-        int file = (int)syscall(SYS_openat2, root, relative, &how, sizeof(how));
+        int file = open_workspace_operand(root, candidate);
         if (file >= 0) {
             close(file);
         } else if (errno != ENOENT && errno != ENOTDIR) {
@@ -494,18 +491,21 @@ static int append_argument(char *argv[256], size_t *used, const char *word, int 
     return 0;
 }
 
-static int execute_program(TSNode node, const char *source, int root)
+static int execute_program(TSNode node, const char *source, int root, json_object *programs)
 {
-    char *fragment = strndup(
-        source + ts_node_start_byte(node), ts_node_end_byte(node) - ts_node_start_byte(node));
-    if (fragment == NULL) {
+    /* 按原文范围使用已授权参数，避免子进程重新解析命令并重新读取策略。 */
+    json_object *arguments = NULL;
+    for (size_t index = 0; index < json_object_array_length(programs); ++index) {
+        json_object *step = json_object_array_get_idx(programs, index);
+        if (json_object_get_int64(json_object_object_get(step, "start")) == ts_node_start_byte(node)
+            && json_object_get_int64(json_object_object_get(step, "end")) == ts_node_end_byte(node)) {
+            arguments = json_object_object_get(step, "argv");
+            break;
+        }
+    }
+    if (arguments == NULL) {
         return 126;
     }
-    json_object *policy = command_policy(fragment);
-    free(fragment);
-    json_object *steps = json_object_object_get(policy, "programs");
-    json_object *step = json_object_array_get_idx(steps, 0);
-    json_object *arguments = json_object_object_get(step, "argv");
     size_t count = json_object_array_length(arguments);
     char *argv[256] = { 0 };
     int status = 126;
@@ -613,18 +613,18 @@ cleanup:
     for (size_t index = 0; index < used; ++index) {
         free(argv[index]);
     }
-    json_object_put(policy);
     return status;
 }
 
-static int execute_node(TSNode node, const char *source, int root, unsigned depth)
+static int execute_node(TSNode node, const char *source, int root,
+    json_object *programs, unsigned depth)
 {
     if (depth > 128) {
         return 126;
     }
     const char *type = ts_node_type(node);
     if (strcmp(type, "command") == 0) {
-        return execute_program(node, source, root);
+        return execute_program(node, source, root, programs);
     }
     uint32_t count = ts_node_named_child_count(node);
     if (strcmp(type, "pipeline") == 0) {
@@ -638,6 +638,7 @@ static int execute_node(TSNode node, const char *source, int root, unsigned dept
                 || start_child(ts_node_named_child(node, index),
                        source,
                        root,
+                       programs,
                        input,
                        last ? STDOUT_FILENO : channel[1],
                        depth,
@@ -690,7 +691,8 @@ static int execute_node(TSNode node, const char *source, int root, unsigned dept
         condition = NULL;
         if (!skip) {
             pid_t pid;
-            if (start_child(child, source, root, STDIN_FILENO, STDOUT_FILENO, depth, &pid) != 0) {
+            if (start_child(child, source, root, programs, STDIN_FILENO, STDOUT_FILENO,
+                    depth, &pid) != 0) {
                 return 126;
             }
             status = wait_child(pid);
@@ -712,10 +714,9 @@ int observe_command(const char *command, int root, const char *cwd)
 {
     observer_whitelist_reload();
     relative_cwd = cwd;
-    json_object *policy = command_policy(command);
-    bool allowed = json_object_get_int(json_object_object_get(policy, "level")) == 1
-        && json_object_object_get(policy, "denial_reason") == NULL;
-    if (!allowed) {
+    TSTree *tree = NULL;
+    json_object *policy = analyze_command_policy(command, -1, NULL, NULL, &tree);
+    if (tree == NULL) {
         json_object_put(policy);
         fputs("该命令不是可直接执行的观察类命令\n", stderr);
         return 126;
@@ -728,24 +729,17 @@ int observe_command(const char *command, int root, const char *cwd)
         .rlim_cur = COMMAND_OBSERVE_TIMEOUT_MS / 1000U,
         .rlim_max = COMMAND_OBSERVE_TIMEOUT_MS / 1000U,
     };
-    TSParser *parser = ts_parser_new();
-    TSTree *tree = NULL;
-    if (root >= 0 && parser != NULL && ts_parser_set_language(parser, tree_sitter_bash())) {
-        tree = ts_parser_parse_string(parser, NULL, command, (uint32_t)strlen(command));
-    }
-    if (tree == NULL || setrlimit(RLIMIT_AS, &memory) != 0 || setrlimit(RLIMIT_CPU, &cpu) != 0
+    json_object *programs = json_object_object_get(policy, "programs");
+    int result = 126;
+    if (root < 0 || setrlimit(RLIMIT_AS, &memory) != 0 || setrlimit(RLIMIT_CPU, &cpu) != 0
         || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-        || filesystem_boundary(root, command, tree, json_object_object_get(policy, "programs")) != 0
+        || filesystem_boundary(root, command, tree, programs) != 0
         || syscall_boundary() != 0) {
         perror("宿主机只读边界不可用");
-        ts_tree_delete(tree);
-        ts_parser_delete(parser);
-        json_object_put(policy);
-        return 126;
+    } else {
+        result = execute_node(ts_tree_root_node(tree), command, root, programs, 0);
     }
     json_object_put(policy);
-    int result = execute_node(ts_tree_root_node(tree), command, root, 0);
     ts_tree_delete(tree);
-    ts_parser_delete(parser);
     return result;
 }

@@ -6,7 +6,7 @@ import re
 import uuid
 
 from .documents import VERSION
-from .services import Qdrant, ServiceError, request_json
+from .services import Qdrant, ServiceError, qdrant_headers, request_json
 
 DEFAULT_DOCUMENT_COLLECTION = "ragent_workspace_docs"
 
@@ -31,9 +31,7 @@ class DocumentStore(Qdrant):
         return hashlib.sha256(value.encode()).hexdigest()
 
     def control(self, method: str, path: str, data=None) -> dict:
-        headers = {}
-        if os.environ.get("RAGENT_QDRANT_API_KEY"):
-            headers["api-key"] = os.environ["RAGENT_QDRANT_API_KEY"]
+        headers = qdrant_headers()
         result = request_json(method, self.base_url + path, data, headers, self.timeout)
         if result is None or result.get("status") != "ok":
             raise ServiceError("Qdrant文档管理接口返回无效响应")
@@ -126,6 +124,11 @@ class DocumentStore(Qdrant):
             except (KeyError, TypeError, ValueError) as error:
                 raise ServiceError("文档集合分页内容错误") from error
 
+    @staticmethod
+    def candidate_limit(limit: int) -> int:
+        # 先取足够的候选，再按文档和正文去重。
+        return max(10, limit)
+
     def search_documents(self, vector, limit=5) -> list[dict]:
         # 每次解析别名并固定物理集合，避免发布切换期间混用两代数据。
         name = self.current()
@@ -133,7 +136,7 @@ class DocumentStore(Qdrant):
             return []
         store = self.generation(name)
         self.validate(store, len(vector))
-        return self.select_matches(store.search(vector, max(10, limit)), limit)
+        return self.select_matches(store.search(vector, self.candidate_limit(limit)), limit)
 
     @staticmethod
     def select_matches(matches, limit):

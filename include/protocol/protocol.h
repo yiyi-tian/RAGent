@@ -18,13 +18,11 @@ typedef enum {
     MESSAGE_TASK_CANCEL = 6,
     MESSAGE_SESSION_OPEN = 7,
     MESSAGE_TASK_HEARTBEAT = 8,
-    MESSAGE_COMMAND_QUESTION = 9,
     MESSAGE_RESPONSE = 100,
     MESSAGE_ERROR = 101,
     MESSAGE_COMMAND_PROPOSAL = 102,
     MESSAGE_SESSION_READY = 103,
     MESSAGE_TASK_STATUS = 104,
-    MESSAGE_QUESTION_RESPONSE = 105,
     MESSAGE_WHITELIST_PROPOSAL = 106,
     MESSAGE_TEXT_DELTA = 107,
     MESSAGE_PING = 200,
@@ -64,6 +62,8 @@ void frame_destroy(Frame *frame);
 json_object *json_parse_object(const unsigned char *body, size_t body_length);
 bool text_is_blank(const char *text, size_t length);
 int frame_make_error(uint64_t request_id, const char *code, const char *message, Frame *frame);
+/* 借用已解析的业务对象。返回 0 表示合法，1 表示已生成错误响应，-1 表示构造失败。 */
+int validate_request_body(json_object *body, uint64_t request_id, Frame *response);
 int handle_fixed_request(const Frame *request, Frame *response);
 
 #endif

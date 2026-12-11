@@ -42,8 +42,6 @@ unit="$HOME/.config/systemd/user/ragent-command-reaper.service"
 cat > "$unit" <<UNIT
 [Unit]
 Description=RAGent command resource reaper
-After=ragent-sandbox-docker.service
-Requires=ragent-sandbox-docker.service
 [Service]
 ExecStart="$prefix/libexec/ragent/ragent-reaper"
 Restart=on-failure

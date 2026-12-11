@@ -1,58 +1,41 @@
 #!/usr/bin/env bash
-# 独立rootless守护进程，不切换Docker默认上下文或修改现有数据库容器。
+# 以调用用户的身份准备本地 Podman，无需容器 API 套接字。
 set -euo pipefail
-umask 077
-project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$project_dir"
 if [[ $(id -u) == 0 ]]; then
     echo '请使用普通用户运行此脚本。' >&2
     exit 1
 fi
-for executable in newuidmap newgidmap slirp4netns; do
-    if ! command -v "$executable" >/dev/null; then
-        sudo apt-get update
-        sudo apt-get install -y uidmap slirp4netns fuse-overlayfs dbus-user-session
-        break
-    fi
-done
-if [[ ! -x /usr/bin/dockerd-rootless.sh ]]; then
-    echo '缺少dockerd-rootless.sh，请安装Docker Engine的rootless组件。' >&2
+
+if [[ ! -x /usr/bin/podman ]] || ! command -v slirp4netns >/dev/null; then
+    sudo apt-get update
+    sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs dbus-user-session
+fi
+
+user_unit="user@$(id -u).service"
+control_group=$(systemctl show "$user_unit" -p ControlGroup --value)
+controllers="/sys/fs/cgroup$control_group/cgroup.controllers"
+if [[ -z $control_group || ! -r $controllers ]]; then
+    echo '当前用户没有可用的 systemd cgroup v2 会话。' >&2
     exit 1
 fi
-mkdir -p "$HOME/.config/systemd/user"
-unit_path="$HOME/.config/systemd/user/ragent-sandbox-docker.service"
-cat > "$unit_path" <<'UNIT'
-[Unit]
-Description=RAGent rootless sandbox Docker
-After=default.target
+if ! grep -qw cpu "$controllers" || ! grep -qw memory "$controllers" ||
+    ! grep -qw pids "$controllers"; then
+    sudo systemctl set-property "$user_unit" 'Delegate=cpu memory pids'
+fi
 
-[Service]
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR=%t/ragent-sandbox-rootlesskit
-ExecStart=/usr/bin/dockerd-rootless.sh \
-    --host=unix://%t/ragent-sandbox-docker.sock \
-    --data-root=%h/.local/share/ragent-sandbox-docker \
-    --exec-root=%t/ragent-sandbox-docker-exec \
-    --pidfile=%t/ragent-sandbox-docker.pid
-Restart=on-failure
-RestartSec=2
-TimeoutStartSec=120
-Delegate=yes
-KillMode=mixed
-TasksMax=512
-LimitNOFILE=65536
+if ! /usr/bin/podman --remote=false info --format json | python3 -c '
+import json
+import sys
 
-[Install]
-WantedBy=default.target
-UNIT
-systemctl --user daemon-reload
-systemctl --user enable --now ragent-sandbox-docker.service
-socket_path="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ragent-sandbox-docker.sock"
-for attempt in {1..60}; do
-    if docker --host "unix://$socket_path" info >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-docker --host "unix://$socket_path" info --format '{{json .SecurityOptions}}'
-echo 'rootless Docker服务已就绪；命令镜像与客户端使用 scripts/setup-command-runtime.sh 部署。'
+host = json.load(sys.stdin)["host"]
+ready = (
+    host["security"]["rootless"]
+    and host["security"]["seccompEnabled"]
+    and host["cgroupVersion"] == "v2"
+    and host["cgroupManager"] == "systemd"
+)
+sys.exit(0 if ready else 1)
+'; then
+    echo '命令沙箱需要 rootless Podman、seccomp 和 systemd cgroup v2。' >&2
+    exit 1
+fi

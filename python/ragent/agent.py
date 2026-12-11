@@ -32,64 +32,25 @@ RETRIEVAL_INSTRUCTION = (
 )
 RAG_REFERENCE = re.compile(
     r"^(?:(?:那么|那)[，,\s]*)?"
-    r"(?:它(?:的|们|会|呢|怎么|如何|可以)|其(?:默认|对应|的)|前者|后者|"
-    r"(?:这个|该)(?:用户|账户|命令|参数|选项|服务|进程|文件|目录))"
+    r"(?:它|其(?:默认|对应|的)|前者|后者|这个|这些|那个|那些|该(?!怎么|如何))"
 )
 RAG_TERM = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
-RAG_ROOT_QUESTION = re.compile(
-    r"(?:什么是\s*root|root\s*(?:是什么|是什么意思)?)[？?。.!！]?",
-    re.IGNORECASE,
-)
-RAG_ROOT_UID_QUESTION = re.compile(
-    r"(?:root\s*(?:用户|账户|账号)?\s*的?\s*|(?:(?:那么|那)[，,\s]*)?它的\s*)"
-    r"(?:默认\s*)?UID\s*(?:是(?:多少|什么)|呢)?[？?。]?",
-    re.IGNORECASE,
-)
-RAG_LOCAL_REQUEST = re.compile(
-    r"^(?:请?(?:根据|基于)(?:知识库|资料|文档)[，,\s]*)?"
-    r"(?:请(?:你|帮我)?|帮我|我要你|能否)?\s*(?:实际|直接)?\s*"
-    r"(?:查看|列出|统计|删除|读取|检查|告诉我|显示)\s*"
-    r"(?:当前工作区|本工作区|这个工作区|当前目录|我(?:的|这台)(?:机器|电脑)|本机|当前系统)"
-)
-RAG_INSTRUCTION_QUESTION = re.compile(
-    r"(?:怎么|如何|用什么|用哪个|什么命令|哪些命令|的命令|的用法|的步骤|命令示例|举例)"
-)
-RAG_LOCAL_REPLY = "当前是知识库问答模式。查看本机状态或操作工作区，请用 /agent 或 /cmd。"
 
 
-def rag_queries(query: str, previous: str) -> tuple[str, str | None]:
-    """为指代和精确术语补足检索主题，短问句未命中时最多重查一次。"""
-    current = query.strip()
+def contextual_retry(query: str, previous: str) -> str | None:
+    """仅在首查无匹配后，用指代或共享术语关联上一问。"""
     previous = previous.strip()
-    if re.search(r"\bpipefail\b", current, re.IGNORECASE):
-        focused = f"{query}\n检索重点：Bash pipeline exit status, pipefail, set -o"
-        if len(focused) <= MAX_QUERY_LENGTH:
-            return focused, None
-
+    current = query.strip()
+    if not previous or previous.casefold() == current.casefold():
+        return None
+    if not RAG_REFERENCE.match(current):
+        current_terms = set(RAG_TERM.findall(current.casefold()))
+        if current_terms.isdisjoint(RAG_TERM.findall(previous.casefold())):
+            return None
     contextual = f"{query}\n上一问的主题：{previous}"
-    use_previous = (
-        bool(previous)
-        and previous.casefold() != current.casefold()
-        and len(contextual) <= MAX_QUERY_LENGTH
-    )
-    refers_to_previous = use_previous and RAG_REFERENCE.match(current) is not None
-    uid_query = contextual if refers_to_previous else query
-    if RAG_ROOT_UID_QUESTION.fullmatch(current) and re.search(
-        r"\b(?:root|superuser)\b", uid_query, re.IGNORECASE
-    ):
-        # 检索账户的 UID 定义时，独立使用资料中的术语，避免「root 是什么」召回宽泛介绍。
-        return "root superuser numeric user ID UID Linux accounts always", None
-    if refers_to_previous:
-        return contextual, None
-    if use_previous and len(current) <= 24 and "/" not in current:
-        current_terms = {term.casefold() for term in RAG_TERM.findall(current)}
-        previous_terms = {term.casefold() for term in RAG_TERM.findall(previous)}
-        if current_terms & previous_terms:
-            return query, contextual
-    if RAG_ROOT_QUESTION.fullmatch(current):
-        focused = f"{query}\n检索重点：Linux root user、superuser、根目录（root directory）"
-        return query, focused
-    return query, None
+    if len(contextual) > MAX_QUERY_LENGTH:
+        return None
+    return contextual
 
 
 @tool
@@ -193,12 +154,6 @@ async def answer(
         *history_messages(history, restore_web=mode != "rag"),
     ]
     messages.append(HumanMessage(content=query))
-    if (
-        mode == "rag"
-        and RAG_LOCAL_REQUEST.match(query.strip())
-        and not RAG_INSTRUCTION_QUESTION.search(query)
-    ):
-        return {"text": RAG_LOCAL_REPLY, "sources": [], "actions": []}
     sources = []
     actions = []
     selected_model = model or MockModel()
@@ -264,12 +219,12 @@ async def answer(
     try:
         async with asyncio.timeout(timeout):
             if mode == "rag":
-                # history_messages 已验证角色顺序，最后一组的首项是最近的用户问题。
-                previous = history[-2]["content"] if history else ""
-                first, retry = rag_queries(query, previous)
-                result = await execute("search_documents", {"query": first})
-                if retrieval_miss and not retrieval_empty and retry is not None:
-                    result = await execute("search_documents", {"query": retry})
+                result = await execute("search_documents", {"query": query})
+                if retrieval_miss and not retrieval_empty and history:
+                    # history_messages 已验证每轮由用户问题和回答组成。
+                    retry = contextual_retry(query, history[-2]["content"])
+                    if retry is not None:
+                        result = await execute("search_documents", {"query": retry})
                 if actions[-1]["status"] == "failed":
                     raise RetrievalError("检索服务不可用")
                 if retrieval_empty:

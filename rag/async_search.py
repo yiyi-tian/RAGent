@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 import json
-import os
 import time
 from typing import Any, Literal, overload
 
@@ -14,6 +13,7 @@ from .document_store import DocumentStore
 from .runtime import remaining_timeout
 from .services import (
     MAX_RESPONSE,
+    qdrant_headers,
     TLS_CONTEXT,
     Embedding,
     Qdrant,
@@ -140,10 +140,7 @@ class AsyncSearch:
     ) -> dict[str, Any]: ...
 
     async def qdrant(self, store, method, path="", data=None, *, missing=False, timeout=None):
-        headers = {}
-        key = os.environ.get("RAGENT_QDRANT_API_KEY")
-        if key:
-            headers["api-key"] = key
+        headers = qdrant_headers()
         suffix = store.url.removeprefix(store.base_url) + path
         started = time.monotonic()
         try:
@@ -160,8 +157,7 @@ class AsyncSearch:
 
     async def current(self) -> tuple[Qdrant, dict] | None:
         documents = self.documents
-        key = os.environ.get("RAGENT_QDRANT_API_KEY")
-        headers = {"api-key": key} if key else {}
+        headers = qdrant_headers()
         aliases = await self.request(
             "GET", documents.base_url, "/aliases", None, headers, documents.timeout
         )
@@ -183,7 +179,7 @@ class AsyncSearch:
     ):
         store, info = current
         self.documents.validate(store, len(vector), info=info)
-        request = store.search_request(vector, max(10, limit))
+        request = store.search_request(vector, self.documents.candidate_limit(limit))
         matches = store.parse_search(await self.qdrant(store, "POST", "/points/query", request))
         # 排除与问题相关度过低的候选。
         relevant = [match for match in matches if match["score"] >= 0.45]

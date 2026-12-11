@@ -18,8 +18,6 @@ typedef struct {
     int64_t input_wait_ms;
 } ClientUI;
 
-/* 返回调用者释放的追问文本；EOF或取消返回NULL。 */
-char *client_ui_question(ClientUI *ui);
 bool client_ui_animation_enabled(void);
 void client_ui_progress(void *context, const char *phase);
 void client_ui_clear_wait(ClientUI *ui);

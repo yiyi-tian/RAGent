@@ -32,26 +32,27 @@ static ServerOptions default_options(void)
     return options;
 }
 
-static int parse_config_number(json_object *value, const char *key, unsigned minimum,
-                               unsigned maximum, unsigned *result, char *error, size_t error_size)
+typedef struct {
+    const char *key;
+    const char *flag;
+    unsigned minimum;
+    unsigned maximum;
+    unsigned *target;
+} NumberOption;
+
+static const NumberOption *find_number(const NumberOption *numbers, const char *name, bool cli)
 {
-    if (!json_object_is_type(value, json_type_int)) {
-        snprintf(error, error_size, "%s必须是整数", key);
-        return -1;
+    for (; numbers->key != NULL; ++numbers) {
+        const char *candidate = cli ? numbers->flag : numbers->key;
+        if (candidate != NULL && strcmp(candidate, name) == 0) {
+            return numbers;
+        }
     }
-    const int64_t integer = json_object_get_int64(value);
-    if (integer < 0 || (uint64_t)integer > UINT_MAX ||
-        parse_unsigned(json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN),
-                       minimum,
-                       maximum,
-                       result) != 0) {
-        snprintf(error, error_size, "%s超出范围", key);
-        return -1;
-    }
-    return 0;
+    return NULL;
 }
 
-static int load_config(const char *path, ServerOptions *options, char *error, size_t error_size)
+static int load_config(const char *path, ServerOptions *options, const NumberOption *numbers,
+                       char *error, size_t error_size)
 {
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
@@ -101,12 +102,6 @@ static int load_config(const char *path, ServerOptions *options, char *error, si
                 return -1;
             }
             strcpy(options->agent_url, json_object_get_string(value));
-        } else if (strcmp(key, "agent_timeout_ms") == 0) {
-            if (parse_config_number(
-                    value, key, 1, 600000, &options->agent_timeout_ms, error, error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
         } else if (strcmp(key, "host") == 0) {
             if (!json_object_is_type(value, json_type_string)) {
                 set_error(error, error_size, "host必须是字符串");
@@ -120,52 +115,20 @@ static int load_config(const char *path, ServerOptions *options, char *error, si
                 return -1;
             }
             strcpy(options->host, host);
-        } else if (strcmp(key, "port") == 0) {
-            if (parse_config_number(value, key, 0, 65535, &options->port, error, error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
-        } else if (strcmp(key, "max_connections") == 0) {
-            if (parse_config_number(
-                    value, key, 1, 4096, &options->max_connections, error, error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
-        } else if (strcmp(key, "max_pending_bytes") == 0) {
-            if (parse_config_number(value,
-                                    key,
-                                    RAGENT_MAX_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
-                                    64U * 1024U * 1024U,
-                                    &options->max_pending_bytes,
-                                    error,
-                                    error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
-        } else if (strcmp(key, "queue_timeout_ms") == 0) {
-            if (parse_config_number(value, key, 0, 600000, &options->queue_timeout_ms,
-                                    error, error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
-        } else if (strcmp(key, "worker_threads") == 0 || strcmp(key, "task_capacity") == 0 ||
-                   strcmp(key, "result_capacity") == 0) {
-            unsigned *target;
-            unsigned maximum = 4096;
-            if (strcmp(key, "worker_threads") == 0) {
-                target = &options->worker_threads;
-                maximum = MAX_WORKER_THREADS;
-            } else if (strcmp(key, "task_capacity") == 0) {
-                target = &options->task_capacity;
-            } else {
-                target = &options->result_capacity;
-            }
-            if (parse_config_number(value, key, 1, maximum, target, error, error_size) != 0) {
-                json_object_put(root);
-                return -1;
-            }
         } else {
-            snprintf(error, error_size, "未知配置字段: %s", key);
+            const NumberOption *number = find_number(numbers, key, false);
+            if (number == NULL) {
+                snprintf(error, error_size, "未知配置字段: %s", key);
+            } else if (!json_object_is_type(value, json_type_int)) {
+                snprintf(error, error_size, "%s必须是整数", key);
+            } else {
+                int64_t integer = json_object_get_int64(value);
+                if (integer >= number->minimum && integer <= number->maximum) {
+                    *number->target = (unsigned)integer;
+                    continue;
+                }
+                snprintf(error, error_size, "%s超出范围", key);
+            }
             json_object_put(root);
             return -1;
         }
@@ -177,6 +140,18 @@ static int load_config(const char *path, ServerOptions *options, char *error, si
 int server_parse_options(int argc, char **argv, ServerOptions *options,
     char *error, size_t error_size)
 {
+    const NumberOption numbers[] = {
+        {"port", "--port", 0, 65535, &options->port},
+        {"max_connections", "--max-connections", 1, 4096, &options->max_connections},
+        {"max_pending_bytes", "--max-pending-bytes", RAGENT_MAX_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
+         64U * 1024U * 1024U, &options->max_pending_bytes},
+        {"queue_timeout_ms", "--queue-timeout-ms", 0, 600000, &options->queue_timeout_ms},
+        {"worker_threads", "--worker-threads", 1, MAX_WORKER_THREADS, &options->worker_threads},
+        {"task_capacity", "--task-capacity", 1, 4096, &options->task_capacity},
+        {"result_capacity", "--result-capacity", 1, 4096, &options->result_capacity},
+        {"agent_timeout_ms", NULL, 1, 600000, &options->agent_timeout_ms},
+        {0},
+    };
     *options = default_options();
     for (int index = 1; index < argc; ++index) {
         if (strcmp(argv[index], "--config") == 0) {
@@ -184,7 +159,7 @@ int server_parse_options(int argc, char **argv, ServerOptions *options,
                 set_error(error, error_size, "--config缺少路径");
                 return -1;
             }
-            if (load_config(argv[++index], options, error, error_size) != 0) {
+            if (load_config(argv[++index], options, numbers, error, error_size) != 0) {
                 return -1;
             }
         }
@@ -196,7 +171,6 @@ int server_parse_options(int argc, char **argv, ServerOptions *options,
             return -1;
         }
         const char *value = argv[++index];
-        unsigned parsed = 0;
         if (strcmp(argument, "--config") == 0) {
             continue;
         } else if (strcmp(argument, "--host") == 0) {
@@ -207,54 +181,17 @@ int server_parse_options(int argc, char **argv, ServerOptions *options,
                 return -1;
             }
             strcpy(options->host, value);
-        } else if (strcmp(argument, "--port") == 0) {
-            if (parse_unsigned(value, 0, 65535, &parsed) != 0) {
-                goto invalid_number;
-            }
-            options->port = parsed;
-        } else if (strcmp(argument, "--max-connections") == 0) {
-            if (parse_unsigned(value, 1, 4096, &parsed) != 0) {
-                goto invalid_number;
-            }
-            options->max_connections = parsed;
-        } else if (strcmp(argument, "--max-pending-bytes") == 0) {
-            if (parse_unsigned(value,
-                               RAGENT_MAX_HEADER_SIZE + RAGENT_MAX_BODY_SIZE,
-                               64U * 1024U * 1024U,
-                               &parsed) != 0) {
-                goto invalid_number;
-            }
-            options->max_pending_bytes = parsed;
-        } else if (strcmp(argument, "--queue-timeout-ms") == 0) {
-            if (parse_unsigned(value, 0, 600000, &parsed) != 0) {
-                goto invalid_number;
-            }
-            options->queue_timeout_ms = parsed;
-        } else if (strcmp(argument, "--worker-threads") == 0 ||
-                   strcmp(argument, "--task-capacity") == 0 ||
-                   strcmp(argument, "--result-capacity") == 0) {
-            unsigned maximum =
-                strcmp(argument, "--worker-threads") == 0 ? MAX_WORKER_THREADS : 4096;
-            if (parse_unsigned(value, 1, maximum, &parsed) != 0) {
-                goto invalid_number;
-            }
-            unsigned *target;
-            if (strcmp(argument, "--worker-threads") == 0) {
-                target = &options->worker_threads;
-            } else if (strcmp(argument, "--task-capacity") == 0) {
-                target = &options->task_capacity;
-            } else {
-                target = &options->result_capacity;
-            }
-            *target = parsed;
         } else {
-            snprintf(error, error_size, "未知参数: %s", argument);
-            return -1;
+            const NumberOption *number = find_number(numbers, argument, true);
+            if (number == NULL) {
+                snprintf(error, error_size, "未知参数: %s", argument);
+                return -1;
+            }
+            if (parse_unsigned(value, number->minimum, number->maximum, number->target) != 0) {
+                snprintf(error, error_size, "数值参数格式错误或超出范围: %s", argument);
+                return -1;
+            }
         }
-        continue;
-    invalid_number:
-        snprintf(error, error_size, "数值参数格式错误或超出范围: %s", argument);
-        return -1;
     }
     return 0;
 }

@@ -3,12 +3,6 @@
 #include "protocol/protocol.h"
 #include <time.h>
 
-/* 原提案在追问及其查证期间保持独立；最多四层，共享原任务的计算预算。 */
-typedef struct {
-    json_object *state;
-    char continuation[33];
-} QuestionParent;
-
 typedef struct {
     json_object *workspace;
     json_object *state;
@@ -19,11 +13,8 @@ typedef struct {
     time_t touched;
     int64_t phase_ms;
     unsigned remaining_ms;
-    QuestionParent parents[4];
-    unsigned question_depth;
     bool retained;
     bool cancelled;
-    bool revisions;
     bool whitelist_management;
 } TaskBridge;
 

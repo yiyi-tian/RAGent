@@ -202,6 +202,39 @@ static bool valid_history(json_object *history)
     return true;
 }
 
+static const char echo_prefix[] = "server received: ";
+
+int validate_request_body(json_object *body, uint64_t request_id, Frame *response)
+{
+    json_object *query = json_object_object_get(body, "query");
+    const char *code = "INVALID_REQUEST";
+    const char *error;
+    if (!json_object_is_type(query, json_type_string) ||
+        text_is_blank(json_object_get_string(query), (size_t)json_object_get_string_len(query))) {
+        error = "query必须是非空白字符串";
+    } else if (!valid_history(json_object_object_get(body, "history"))) {
+        error = "会话历史格式或长度非法";
+    } else {
+        /* 保留原有响应大小边界。JSON 转义每个输入字节最多占六字节。 */
+        const size_t overhead = sizeof("{\"text\":,\"sources\":[]}") - 1 + sizeof(echo_prefix) - 1;
+        size_t limit = RAGENT_MAX_BODY_SIZE - overhead;
+        if ((size_t)json_object_get_string_len(query) <= (limit - 2) / 6) {
+            return 0;
+        }
+        size_t encoded_length;
+        if (json_object_to_json_string_length(query, JSON_C_TO_STRING_PLAIN, &encoded_length)
+            == NULL) {
+            return -1;
+        }
+        if (encoded_length <= limit) {
+            return 0;
+        }
+        code = "INTERNAL_ERROR";
+        error = "编码后的响应超过消息体上限";
+    }
+    return frame_make_error(request_id, code, error, response) == 0 ? 1 : -1;
+}
+
 int handle_fixed_request(const Frame *request, Frame *response)
 {
     if (request->type != MESSAGE_CHAT_REQUEST && request->type != MESSAGE_RAG_REQUEST &&
@@ -221,66 +254,39 @@ int handle_fixed_request(const Frame *request, Frame *response)
         return frame_set_body(response, MESSAGE_PONG, request->request_id, "{}", 2);
     }
 
-    json_object *query = NULL;
-    if (!json_object_object_get_ex(body, "query", &query) ||
-        !json_object_is_type(query, json_type_string)) {
+    int checked = validate_request_body(body, request->request_id, response);
+    if (checked != 0) {
         json_object_put(body);
-        return frame_make_error(
-            request->request_id, "INVALID_REQUEST", "query必须是非空白字符串", response);
-    }
-    const char *query_text = json_object_get_string(query);
-    const size_t query_length = (size_t)json_object_get_string_len(query);
-    if (text_is_blank(query_text, query_length)) {
-        json_object_put(body);
-        return frame_make_error(
-            request->request_id, "INVALID_REQUEST", "query必须是非空白字符串", response);
+        return checked < 0 ? -1 : 0;
     }
 
-    if (!valid_history(json_object_object_get(body, "history"))) {
-        json_object_put(body);
-        return frame_make_error(request->request_id, "INVALID_REQUEST", "会话历史格式或长度非法", response);
-    }
-
-    json_object *result = json_object_new_object();
-    json_object *text = json_object_new_string_len("server received: ", 17);
-    if (result == NULL || text == NULL) {
-        if (result != NULL) {
-            json_object_put(result);
-        }
-        if (text != NULL) {
-            json_object_put(text);
-        }
+    json_object *query = json_object_object_get(body, "query");
+    size_t query_length = (size_t)json_object_get_string_len(query);
+    size_t text_length = sizeof(echo_prefix) - 1 + query_length;
+    char *buffer = malloc(text_length);
+    if (buffer == NULL) {
         json_object_put(body);
         return -1;
     }
-    const size_t prefix_length = (size_t)json_object_get_string_len(text);
-    char *response_text = malloc(prefix_length + query_length + 1);
-    if (response_text == NULL) {
+    memcpy(buffer, echo_prefix, sizeof(echo_prefix) - 1);
+    memcpy(buffer + sizeof(echo_prefix) - 1, json_object_get_string(query), query_length);
+    json_object *text = json_object_new_string_len(buffer, (int)text_length);
+    free(buffer);
+    json_object *result = json_object_new_object();
+    json_object *sources = json_object_new_array();
+    if (text == NULL || result == NULL || sources == NULL) {
         json_object_put(text);
         json_object_put(result);
+        json_object_put(sources);
         json_object_put(body);
         return -1;
     }
-    memcpy(response_text, json_object_get_string(text), prefix_length);
-    memcpy(response_text + prefix_length, query_text, query_length);
-    response_text[prefix_length + query_length] = '\0';
-    json_object_object_add(
-        result,
-        "text",
-        json_object_new_string_len(response_text, (int)(prefix_length + query_length)));
-    free(response_text);
-    json_object_put(text);
-    json_object_object_add(result, "sources", json_object_new_array());
+    json_object_object_add(result, "text", text);
+    json_object_object_add(result, "sources", sources);
     const char *encoded = json_object_to_json_string_ext(result, JSON_C_TO_STRING_PLAIN);
     const size_t encoded_length = strlen(encoded);
-    int status;
-    if (encoded_length > RAGENT_MAX_BODY_SIZE) {
-        status = frame_make_error(
-            request->request_id, "INTERNAL_ERROR", "编码后的响应超过消息体上限", response);
-    } else {
-        status = frame_set_body(
-            response, MESSAGE_RESPONSE, request->request_id, encoded, encoded_length);
-    }
+    int status = frame_set_body(response, MESSAGE_RESPONSE, request->request_id,
+                                encoded, encoded_length);
     json_object_put(result);
     json_object_put(body);
     return status;

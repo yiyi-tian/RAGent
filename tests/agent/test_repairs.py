@@ -6,16 +6,18 @@ import unittest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragent.agent import answer
 from ragent.history import history_messages
-from ragent.tasks import advance_task, new_question_task, new_task
+from ragent.tasks import advance_task, new_task
 
 
 class PlanModel:
     def __init__(self, replies):
         self.replies = iter(replies)
         self.messages = []
+        self.allowed = []
 
     async def ainvoke(self, messages, allowed):
         self.messages.append(list(messages))
+        self.allowed.append(list(allowed))
         return next(self.replies)
 
 
@@ -83,6 +85,56 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超时", final["text"])
         self.assertIn("可能已有部分修改", final["text"])
 
+    async def test_policy_denial_ignores_tool_calls_in_explanation(self):
+        model = PlanModel([command("ls /etc"), command("touch unexpected")])
+        proposal = await advance_task(self.task(), model)
+        result = {
+            "id": "step",
+            "status": "failed",
+            "effect": "none",
+            "execution": "not_started",
+            "code": "COMMAND_NOT_ALLOWED",
+            "text": "操作数超出授权工作区，未执行\n命中操作数：/etc",
+        }
+        final = await advance_task(proposal["state"], model, results=[result])
+        self.assertEqual(model.allowed[-1], [])
+        self.assertEqual(final["kind"], "final")
+        self.assertEqual(final["status"], "incomplete")
+        self.assertNotIn("commands", final)
+        self.assertIn("命中操作数：/etc", final["text"])
+
+    async def test_policy_denial_explanation_keeps_completed_steps(self):
+        model = PlanModel(
+            [
+                command("touch report.txt"),
+                command("ls /etc"),
+                AIMessage(content="已创建 report.txt。读取 /etc 的操作被本地策略拒绝。"),
+            ]
+        )
+        first = await advance_task(self.task(), model)
+        completed = {
+            "id": "step",
+            "status": "success",
+            "effect": "committed",
+            "execution": "completed",
+            "text": "",
+        }
+        second = await advance_task(first["state"], model, results=[completed])
+        denied = {
+            "id": "step",
+            "status": "failed",
+            "effect": "none",
+            "execution": "not_started",
+            "code": "COMMAND_NOT_ALLOWED",
+            "text": "操作数超出授权工作区，未执行\n命中操作数：/etc",
+        }
+        final = await advance_task(second["state"], model, results=[denied])
+        self.assertEqual(model.allowed[-1], [])
+        self.assertEqual(final["status"], "incomplete")
+        self.assertIn("已创建 report.txt", final["text"])
+        records = json.loads(str(model.messages[-1][-1].content))["observations"]
+        self.assertEqual([record["execution"] for record in records], ["completed", "not_started"])
+
     async def test_readonly_timeout_also_stops_automatic_actions(self):
         model = PlanModel([command("find .")])
         proposal = await advance_task(self.task(), model)
@@ -125,56 +177,6 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertIn("完成的修改保留", final["text"])
-
-    async def test_revision_creates_separate_state(self):
-        initial = await advance_task(self.task(), PlanModel([command("touch original")]))
-        before = json.dumps(initial["state"])
-        question = new_question_task(initial["state"], "step", "改用Python")
-        model = PlanModel([command("改用Python", "revise_task"), command("touch new.py")])
-        revised = await advance_task(question, model)
-        self.assertTrue(revised["replaces_pending"])
-        self.assertEqual(revised["state"]["mode"], "cmd")
-        self.assertEqual(revised["commands"][0]["command"], "touch new.py")
-        self.assertEqual(json.dumps(initial["state"]), before)
-        self.assertNotIn("touch original", str(model.messages[-1]))
-
-    async def test_revision_remembers_completed_prefix(self):
-        response = command("touch first")
-        response.tool_calls.append(
-            {"name": "run_command", "args": {"command": "touch second"}, "id": "next"}
-        )
-        initial = await advance_task(self.task(), PlanModel([response]))
-        completed = [{"id": "step", "status": "success", "effect": "committed", "text": "written"}]
-        question = new_question_task(initial["state"], "next", "改用Python", completed=completed)
-        self.assertTrue(question["writes_completed"])
-        self.assertIn("written", str(question["messages"]))
-        model = PlanModel([command("改用Python", "revise_task"), command("touch new.py")])
-        result = await advance_task(question, model)
-        self.assertTrue(result["state"]["writes_completed"])
-        self.assertEqual(len(result["state"]["actions"]), 1)
-        self.assertIn("touch first", str(model.messages[-1]))
-        self.assertNotIn("touch second", str(model.messages[-1]))
-        with self.assertRaises(ValueError):
-            new_question_task(initial["state"], "next", "改用Python", completed=[])
-
-    async def test_legacy_client_cannot_replace_proposal(self):
-        initial = await advance_task(self.task(), PlanModel([command("touch old")]))
-        question = new_question_task(initial["state"], "step", "改用Python", allow_revision=False)
-        model = PlanModel([command("改用Python", "revise_task")])
-        result = await advance_task(question, model)
-        self.assertEqual(result["kind"], "final")
-        self.assertNotIn("commands", result)
-
-    async def test_parallel_revision_is_not_executed(self):
-        initial = await advance_task(self.task(), PlanModel([command("touch original")]))
-        question = new_question_task(initial["state"], "step", "改用Python")
-        response = command("改用Python", "revise_task")
-        response.tool_calls.append(
-            {"name": "run_command", "args": {"command": "touch bad"}, "id": "bad"}
-        )
-        result = await advance_task(question, PlanModel([response]))
-        self.assertEqual(result["kind"], "final")
-        self.assertNotIn("commands", result)
 
     async def test_history_reaches_chat_and_command_models(self):
         history = [

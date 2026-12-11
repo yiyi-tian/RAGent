@@ -7,6 +7,6 @@
   "task_capacity": 64,
   "queue_timeout_ms": 3000,
   "result_capacity": 256,
-  "agent_url": "http://127.0.0.1:9001/tasks",
+  "agent_url": "http://127.0.0.1:9100/tasks",
   "agent_timeout_ms": 125000
 }

@@ -15,7 +15,6 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t stopping;
-static char endpoint[256];
 
 static void stop(int number)
 {
@@ -23,17 +22,17 @@ static void stop(int number)
     stopping = 1;
 }
 
-static int docker(char *const command[], CommandResult *result)
+static int podman(char *const command[], CommandResult *result)
 {
-    char *argv[32] = { "docker", "--host", endpoint };
-    size_t count = 3;
+    char *argv[32] = { "podman", "--remote=false" };
+    size_t count = 2;
     for (size_t index = 0; command[index] != NULL; ++index) {
         if (count == 31) {
             return -1;
         }
         argv[count++] = command[index];
     }
-    return command_capture("/usr/bin/docker", argv, NULL, 0, 65536, 5000, &stopping, result);
+    return command_capture("/usr/bin/podman", argv, NULL, 0, 65536, 5000, &stopping, result);
 }
 
 static const char *text_field(json_object *object, const char *name)
@@ -75,7 +74,7 @@ static int reap_containers(void)
         "{{.Names}}",
         NULL,
     };
-    if (docker(args, &list) != 0) {
+    if (podman(args, &list) != 0) {
         return -1;
     }
     char *context = NULL;
@@ -86,7 +85,7 @@ static int reap_containers(void)
         }
         char *inspect[] = { "inspect", name, "--format", "{{json .Config.Labels}}", NULL };
         CommandResult captured;
-        if (docker(inspect, &captured) != 0) {
+        if (podman(inspect, &captured) != 0) {
             continue;
         }
         json_object *labels
@@ -103,8 +102,8 @@ static int reap_containers(void)
             json_object_put(labels);
         }
         if (dead) {
-            char *remove[] = { "rm", "--force", name, NULL };
-            if (docker(remove, &captured) != 0) {
+            char *remove[] = { "rm", "--force", "--time=0", "--ignore", name, NULL };
+            if (podman(remove, &captured) != 0) {
                 return -1;
             }
         }
@@ -231,10 +230,6 @@ int main(int argc, char **argv)
     if (getuid() == 0 || argc > 2 || (argc == 2 && strcmp(argv[1], "--once") != 0)) {
         return 2;
     }
-    snprintf(endpoint,
-        sizeof(endpoint),
-        "unix:///run/user/%lu/ragent-sandbox-docker.sock",
-        (unsigned long)getuid());
     struct sigaction action = { 0 };
     action.sa_handler = stop;
     sigemptyset(&action.sa_mask);

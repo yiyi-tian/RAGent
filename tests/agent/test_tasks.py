@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from ragent.agent import RETRIEVAL_INSTRUCTION
 from ragent.evidence import render_citations
-from ragent.tasks import advance_task, new_task, new_question_task
+from ragent.tasks import advance_task, new_task
 
 
 class Script:
@@ -247,6 +247,16 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["actions"][1]["status"], "failed")
         self.assertEqual(len(model.messages), 1)
 
+    async def test_resource_requests_require_client_support_and_preserve_scope(self):
+        args = {"command": "tool --version", "read_only_dir": "/opt/tool", "network": True}
+        call = AIMessage(content="", tool_calls=[{"name": "run_command", "args": args, "id": "x"}])
+        final = AIMessage(content="客户端无法批准该操作")
+        legacy = await advance_task(new_task("检查工具", "cmd", {}), Script([call, final]))
+        self.assertEqual(legacy["kind"], "final")
+        workspace = {"resource_approvals": True}
+        supported = await advance_task(new_task("检查工具", "cmd", workspace), Script([call]))
+        self.assertEqual(supported["commands"], [{"id": "x", "cwd": ".", **args}])
+
     async def test_unknown_command_arguments_are_rejected(self):
         model = Script(
             [
@@ -323,137 +333,6 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         )
         proposal = await advance_task(new_task("创建文件", "cmd", {"name": "test"}), model)
         return proposal["state"]
-
-    async def test_question_keeps_original_tool_context_unchanged(self):
-        parent = await self.parent()
-        before = json.dumps(parent, ensure_ascii=False)
-        state = new_question_task(parent, "write", "会覆盖吗？")
-        model = Script([AIMessage(content="touch不会清空已有文件内容。")])
-        final = await advance_task(state, model)
-        self.assertEqual(final["status"], "completed")
-        self.assertEqual(json.dumps(parent, ensure_ascii=False), before)
-        self.assertEqual(final["question_history"][-1]["question"], "会覆盖吗？")
-        self.assertNotIn("tool_calls", json.dumps(state["messages"], ensure_ascii=False))
-
-    async def test_question_can_retrieve_and_resume_host_tool_results(self):
-        parent = await self.parent()
-        model = Script(
-            [
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"name": "search_documents", "args": {"query": "touch"}, "id": "manual"},
-                        {"name": "run_command", "args": {"command": "ls"}, "id": "check"},
-                    ],
-                ),
-                AIMessage(content="手册与目录结果已确认，原命令尚未执行。"),
-            ]
-        )
-        state = new_question_task(parent, "write", "需要哪些现有文件？")
-        proposal = await advance_task(state, model)
-        self.assertEqual(proposal["kind"], "command_proposal")
-        final = await advance_task(
-            proposal["state"],
-            model,
-            results=[
-                {"id": "check", "status": "success", "text": "existing.txt", "effect": "none"}
-            ],
-        )
-        self.assertEqual(final["status"], "completed")
-        results = [item for item in model.messages[-1] if isinstance(item, ToolMessage)]
-        self.assertEqual({item.tool_call_id for item in results}, {"manual", "check"})
-        self.assertEqual(parent["pending"][0]["command"], "touch original")
-
-    async def test_original_command_cannot_be_resubmitted_as_check(self):
-        parent = await self.parent()
-        model = Script(
-            [
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "run_command",
-                            "args": {"command": "touch original"},
-                            "id": "again",
-                        }
-                    ],
-                ),
-                AIMessage(content="原命令仍需确认。"),
-            ]
-        )
-        final = await advance_task(new_question_task(parent, "write", "解释一下"), model)
-        self.assertEqual(final["kind"], "final")
-        self.assertFalse(final["writes_completed"])
-
-    async def test_question_history_is_separate_and_target_is_checked(self):
-        parent = await self.parent()
-        first = await advance_task(
-            new_question_task(parent, "write", "第一个问题"),
-            Script([AIMessage(content="第一个解释")]),
-        )
-        parent["question_history"] = first["question_history"]
-        second = new_question_task(parent, "write", "再说详细些")
-        self.assertIn("第一个解释", json.dumps(second["messages"], ensure_ascii=False))
-        with self.assertRaises(ValueError):
-            new_question_task(parent, "other", "解释")
-        with self.assertRaises(ValueError):
-            new_question_task(parent, "write", " " * 8193)
-
-    async def test_question_can_retrieve_without_mutating_parent_tool_messages(self):
-        parent = await self.parent()
-        original = json.dumps(parent, sort_keys=True)
-        model = Script(
-            [
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "search_documents",
-                            "args": {"query": "shell重定向"},
-                            "id": "manual",
-                        }
-                    ],
-                ),
-                AIMessage(content="重定向会覆盖已有目标[证据1]。"),
-            ]
-        )
-
-        async def retrieve(query):
-            return {
-                "text": "重定向说明",
-                "sources": [
-                    {"source": "bash(1)", "chunk_id": "bash", "text": "重定向说明", "score": 0.9}
-                ],
-            }
-
-        final = await advance_task(
-            new_question_task(parent, "write", "解释重定向"), model, retrieve
-        )
-        self.assertIn("search_documents", model.allowed[0])
-        self.assertEqual(final["sources"][0]["source"], "bash(1)")
-        self.assertEqual(json.dumps(parent, sort_keys=True), original)
-
-    async def test_failed_question_retrieval_does_not_cancel_parent(self):
-        from rag.services import ServiceError
-
-        parent = await self.parent()
-        model = Script(
-            [
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"name": "search_documents", "args": {"query": "重定向"}, "id": "lookup"}
-                    ],
-                )
-            ]
-        )
-
-        async def failed(query):
-            raise ServiceError("模拟检索中断")
-
-        result = await advance_task(new_question_task(parent, "write", "查一下手册"), model, failed)
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(parent["pending"][0]["command"], "touch original")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,6 @@ typedef struct {
     bool whitelist_only;
     uint64_t next_request_id;
     FrameDecoder decoder;
-    Frame deferred;
     volatile sig_atomic_t *interrupted;
     ClientProgress progress;
     void *progress_context;

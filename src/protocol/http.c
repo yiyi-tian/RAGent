@@ -20,7 +20,6 @@ static const struct {
     {MESSAGE_COMMAND_RESULT, "results"},
     {MESSAGE_TASK_CANCEL, "cancel"},
     {MESSAGE_TASK_HEARTBEAT, "heartbeat"},
-    {MESSAGE_COMMAND_QUESTION, "question"},
     {MESSAGE_PING, "/health"},
 };
 
@@ -34,7 +33,6 @@ static const struct {
     {MESSAGE_COMMAND_PROPOSAL, "command_proposal"},
     {MESSAGE_SESSION_READY, "session_ready"},
     {MESSAGE_TASK_STATUS, "task_status"},
-    {MESSAGE_QUESTION_RESPONSE, "question_response"},
     {MESSAGE_WHITELIST_PROPOSAL, "whitelist_proposal"},
     {MESSAGE_PONG, "health"},
 };
@@ -609,7 +607,7 @@ int frame_encode(const Frame *frame, unsigned char **encoded, size_t *encoded_le
         if (path == NULL) {
             return -1;
         }
-        if (frame->type >= MESSAGE_COMMAND_RESULT && frame->type <= MESSAGE_COMMAND_QUESTION
+        if (frame->type >= MESSAGE_COMMAND_RESULT && frame->type <= MESSAGE_TASK_HEARTBEAT
             && frame->type != MESSAGE_SESSION_OPEN) {
             snprintf(task_path, sizeof(task_path), "/v1/tasks/%" PRIu64 "/%s",
                 frame->request_id, path);

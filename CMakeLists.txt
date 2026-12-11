@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(RAGent VERSION 0.5.0 LANGUAGES C)
+project(RAGent VERSION 0.5.1 LANGUAGES C)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "RAGent currently requires Linux")
@@ -32,6 +32,7 @@ set(RAGENT_SERVER_SOURCES
     src/server/config.c
     src/server/runtime.c
     src/server/worker_pool.c
+    src/server/upstream_worker.c
     src/server/agent_http.c
     src/server/task_bridge.c)
 add_executable(agent-server ${RAGENT_SERVER_SOURCES})
@@ -136,7 +137,8 @@ if(BUILD_TESTING)
     target_compile_definitions(agent-server-test PRIVATE RAGENT_TESTING)
     target_link_libraries(agent-server-test PRIVATE agent-common Threads::Threads PkgConfig::CURL)
     target_compile_options(agent-server-test PRIVATE -Wall -Wextra -Wpedantic)
-    add_executable(worker-pool-test tests/worker_pool_test.c src/server/worker_pool.c src/server/agent_http.c)
+    add_executable(worker-pool-test tests/worker_pool_test.c
+        src/server/worker_pool.c src/server/upstream_worker.c src/server/agent_http.c)
     target_compile_definitions(worker-pool-test PRIVATE RAGENT_TESTING)
     target_link_libraries(worker-pool-test PRIVATE agent-common Threads::Threads PkgConfig::CURL)
     # Release 构建中测试仍需执行 assert，不能让 NDEBUG 移除检查和测试调用。
@@ -183,6 +185,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/agent_workers_test.py)
         set_tests_properties(agent-workers-integration PROPERTIES
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 180 RUN_SERIAL TRUE)
+        add_test(NAME benchmark-unit COMMAND ${Python3_EXECUTABLE}
+            -m unittest discover -s tests/benchmark -p test_*.py -v)
+        set_tests_properties(benchmark-unit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            TIMEOUT 90)
         add_test(NAME agent-unit COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/agent -v)
         set_tests_properties(agent-unit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             ENVIRONMENT "RAGENT_SERVER=$<TARGET_FILE:agent-server>;RAGENT_WHITELIST_HOME_FIXTURE=$<TARGET_FILE:whitelist-home-fixture>"

@@ -31,78 +31,67 @@ class InspectingModel:
 
 
 class GroundingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_rag_uses_context_only_for_short_related_queries_or_references(self):
-        previous = "什么是 root 用户？"
+    async def test_rag_returns_document_evidence_for_original_query(self):
+        for query in (
+            "root 用户的 UID 是多少？",
+            "pipefail 是项目中的哪个配置项？",
+            "查看本机的负载和进程数",
+            "织物 Amber 的洗涤温度是多少？",
+        ):
+            with self.subTest(query=query):
+                source = {"source": "手册", "chunk_id": "s1", "text": query, "score": 0.9}
+                retrieve = AsyncMock(return_value={"text": query, "sources": [source]})
+                model = AsyncMock()
+                model.ainvoke.return_value = AIMessage(content="见手册[证据1]")
+                result = await answer(query, "rag", model, retriever=retrieve)
+                retrieve.assert_awaited_once_with(query)
+                self.assertEqual(result["sources"], [source])
+                self.assertEqual(result["text"], "见手册[1]")
+                self.assertEqual(model.ainvoke.await_args.args[1], [])
+
+    async def test_rag_retries_only_related_misses_once(self):
+        previous = "介绍织物 Amber"
         history = [
             {"role": "user", "content": previous},
             {"role": "assistant", "content": "上一轮回答。"},
         ]
-        context = f"\n上一问的主题：{previous}"
-        miss = {"text": "未找到相关资料。", "sources": [], "no_match": True}
-        hit = {"text": "查到证据", "sources": []}
-        followup = "那它的默认 UID 呢？"
-        uid_focus = "root superuser numeric user ID UID Linux accounts always"
-        root_focus = "\n检索重点：Linux root user、superuser、根目录（root directory）"
-        directory = "什么是根目录 /？"
-        long_query = "如何查看系统中的 root 用户最近一次登录记录并确认它的来源？"
-        comparison = "root 用户的 UID 和普通用户的 UID 如何分配？"
-        for query, prior, results, expected in (
-            ("什么是root", history, [miss, hit], ["什么是root", "什么是root" + context]),
-            ("root 是什么？", history, [miss, miss], ["root 是什么？", "root 是什么？" + context]),
-            (previous, history, [hit], [previous]),
-            (previous, history, [miss], [previous]),
-            (followup, history, [hit], [uid_focus]),
-            ("root 用户的 UID 是多少？", None, [hit], [uid_focus]),
-            (comparison, None, [hit], [comparison]),
-            (directory, history, [miss], [directory]),
-            ("什么是root", None, [miss, hit], ["什么是root", "什么是root" + root_focus]),
-            ("root 是什么？", None, [miss, miss], ["root 是什么？", "root 是什么？" + root_focus]),
-            ("什么是epoll", None, [miss], ["什么是epoll"]),
-            (long_query, history, [miss], [long_query]),
+        miss = {"text": "未命中", "sources": [], "no_match": True}
+        for query, related in (
+            ("它的洗涤温度呢？", True),
+            ("这个系列如何养护？", True),
+            ("Amber / care 标签是什么意思？", True),
+            ("网络配置如何恢复？", False),
+            (previous, False),
+            ("Amber" + "问" * 4091, False),
         ):
-            with self.subTest(query=query, history=prior is not None):
-                retriever = AsyncMock(side_effect=results)
+            with self.subTest(query=query[:30]):
+                retrieve = AsyncMock(return_value=miss)
                 model = AsyncMock()
-                model.ainvoke.return_value = AIMessage(content="依据资料回答。")
-                result = await answer(query, "rag", model, retriever=retriever, history=prior)
-                self.assertEqual(retriever.await_args_list, [call(text) for text in expected])
-                if results[-1] is hit:
-                    model.ainvoke.assert_awaited_once()
-                    self.assertEqual(result["text"], "依据资料回答。")
-                else:
-                    model.ainvoke.assert_not_awaited()
-                    self.assertIn("补充具体对象", result["text"])
+                result = await answer(query, "rag", model, retriever=retrieve, history=history)
+                expected = [call(query)]
+                if related:
+                    expected.append(call(f"{query}\n上一问的主题：{previous}"))
+                self.assertEqual(retrieve.await_args_list, expected)
+                self.assertEqual(result["sources"], [])
+                model.ainvoke.assert_not_awaited()
 
-    async def test_rag_distinguishes_local_requests_from_command_explanations(self):
-        model = AsyncMock()
-        model.ainvoke.return_value = AIMessage(content="依据资料回答。")
-        retriever = AsyncMock(return_value={"text": "查到证据", "sources": []})
-        for query in (
-            "我要你查看当前工作区有哪些文件。",
-            "查看本机的负载和进程数",
-            "根据知识库告诉我当前系统负载和进程数，要求是真实机器结果。",
-        ):
-            result = await answer(query, "rag", model, retriever=retriever)
-            self.assertIn("/agent", result["text"])
-            self.assertFalse(result["actions"])
-        retriever.assert_not_awaited()
-        model.ainvoke.assert_not_awaited()
-        query = "查看当前系统负载的命令是什么？"
-        await answer(query, "rag", model, retriever=retriever)
-        retriever.assert_awaited_once_with(query)
-        model.ainvoke.assert_awaited_once()
-
-    async def test_pipefail_search_targets_status_without_changing_user_question(self):
-        query = "bash 管道默认用哪条命令的退出状态？pipefail 开启后呢？"
-        model = AsyncMock()
-        model.ainvoke.return_value = AIMessage(content="依据资料回答。")
-        retriever = AsyncMock(return_value={"text": "查到证据", "sources": []})
-        await answer(query, "rag", model, retriever=retriever)
-        retriever.assert_awaited_once_with(
-            query + "\n检索重点：Bash pipeline exit status, pipefail, set -o"
-        )
-        messages = model.ainvoke.await_args.args[0]
-        self.assertTrue(any(isinstance(m, HumanMessage) and m.content == query for m in messages))
+    async def test_rag_uses_evidence_from_contextual_retry(self):
+        query = "它的保养周期呢？"
+        history = [
+            {"role": "user", "content": "介绍织机 Amber"},
+            {"role": "assistant", "content": "收到。"},
+        ]
+        source = {"source": "维修手册", "chunk_id": "p4", "text": "每周检查", "score": 1.0}
+        hit = {"text": "每周检查", "sources": [source]}
+        miss = {"text": "未命中", "sources": [], "no_match": True}
+        for responses in ([hit], [miss, hit]):
+            retrieve = AsyncMock(side_effect=responses)
+            model = AsyncMock()
+            model.ainvoke.return_value = AIMessage(content="每周检查[证据1]")
+            result = await answer(query, "rag", model, retriever=retrieve, history=history)
+            self.assertEqual(retrieve.await_count, len(responses))
+            self.assertEqual(result["text"], "每周检查[1]")
+            self.assertEqual(result["sources"], [source])
 
     async def test_rag_empty_and_failed_search_do_not_retry_with_history(self):
         history = [

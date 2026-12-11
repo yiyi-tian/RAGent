@@ -24,26 +24,6 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     -DPython3_EXECUTABLE="$python_executable"
 cmake --build build -j 2
 bash scripts/setup-sandbox.sh
-socket_path="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ragent-sandbox-docker.sock"
-control_group=$(systemctl --user show ragent-sandbox-docker.service -p ControlGroup --value)
-if ! python3 - "$control_group" <<'PYTHON'
-from pathlib import Path
-import sys
-controllers = Path("/sys/fs/cgroup" + sys.argv[1]) / "cgroup.controllers"
-raise SystemExit(0 if {"cpu", "memory", "pids"} <= set(controllers.read_text().split()) else 1)
-PYTHON
-then
-    sudo systemctl set-property "user@$(id -u).service" 'Delegate=cpu memory pids'
-    systemctl --user restart ragent-sandbox-docker.service
-fi
-# 委派变更可能刚刚重启daemon，等待API可用后再导入镜像。
-for attempt in {1..60}; do
-    if docker --host "unix://$socket_path" info >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-docker --host "unix://$socket_path" info >/dev/null
 if [[ $(uname -m) != x86_64 ]]; then
     echo '当前固定基础镜像仅验证Ubuntu 24.04 amd64。' >&2
     exit 1
@@ -57,14 +37,32 @@ if [[ ! -f $archive ]]; then
         --output "$archive"
 fi
 printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status
-docker --host "unix://$socket_path" import \
-    --change "LABEL org.ragent.base.sha256=$checksum" \
-    "$archive" ragent-ubuntu-base:24.04.5 >/dev/null
+base_image=localhost/ragent-ubuntu-base:24.04.5
+installed_checksum=$(/usr/bin/podman --remote=false image inspect \
+    --format '{{index .Config.Labels "org.ragent.base.sha256"}}' "$base_image" \
+    2>/dev/null || true)
+if [[ $installed_checksum != "$checksum" ]]; then
+    /usr/bin/podman --remote=false import \
+        --change "LABEL org.ragent.base.sha256=$checksum" "$archive" "$base_image" >/dev/null
+fi
 context=$(mktemp -d "$project_dir/artifacts/command-runtime/context-XXXXXX")
 trap 'rm -rf -- "$context"' EXIT
 cp build/ragent-launcher "$context/"
-docker --host "unix://$socket_path" build \
+sandbox_image=localhost/ragent-command-sandbox:v4
+/usr/bin/podman --remote=false build --pull=never \
     --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
-    -f sandbox/commands.Dockerfile -t ragent-command-sandbox:v3 "$context"
+    -f sandbox/commands.Dockerfile -t "$sandbox_image" "$context"
+
+# 原生 overlay 首次使用 keep-id 时需重映射镜像层，在部署阶段完成。
+user_id=$(id -u)
+group_id=$(id -g)
+echo '正在验证命令镜像的用户映射，首次部署可能需要几分钟。'
+actual_uid=$(/usr/bin/podman --remote=false run --rm --pull=never --network none \
+    --userns=keep-id --user "$user_id:$group_id" --read-only \
+    --entrypoint /usr/bin/id "$sandbox_image" -u)
+if [[ $actual_uid != "$user_id" ]]; then
+    echo '命令镜像的运行用户与启动用户不一致。' >&2
+    exit 1
+fi
 
 bash scripts/install-client.sh

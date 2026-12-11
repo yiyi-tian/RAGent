@@ -2,7 +2,9 @@
 
 import json
 import os
+import pwd
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -12,7 +14,6 @@ import time
 import unittest
 
 FIXTURE = str(Path(sys.argv.pop(1)).resolve())
-SOCKET = f"/run/user/{os.getuid()}/ragent-sandbox-docker.sock"
 
 
 @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用rootless容器验证")
@@ -23,8 +24,10 @@ class ContainerTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         (self.root / ".env").write_text("SECRET-SENTINEL")
 
-    def run_command(self, command, proxies=None):
-        arguments = [FIXTURE, str(self.root), command, SOCKET]
+    def run_command(self, command, proxies=None, network=False):
+        arguments = [FIXTURE, str(self.root), command]
+        if network:
+            arguments.append("--network")
         environment = os.environ.copy()
         environment["TEST_TOKEN"] = "HOST-ONLY-SENTINEL"
         environment.pop("RAGENT_COMMAND_HTTP_PROXY", None)
@@ -40,9 +43,9 @@ class ContainerTests(unittest.TestCase):
         return result
 
     def test_preparation_refreshes_before_command_execution(self):
-        result = self.run_command("ls")
-        self.assertNotEqual(result["status"], 0)
-        self.assertFalse(result["invoked"])
+        result = self.run_command("touch prepared")
+        self.assertEqual(result["status"], 0, result)
+        self.assertTrue(result["invoked"])
         self.assertGreater(result["updates"], 0)
 
     def test_nonzero_exit_retains_completion_and_partial_write(self):
@@ -79,6 +82,7 @@ class ContainerTests(unittest.TestCase):
                 "RAGENT_COMMAND_HTTP_PROXY": "http://proxy.test:7890",
                 "RAGENT_COMMAND_HTTPS_PROXY": "http://proxy.test:7891",
             },
+            network=True,
         )
         self.assertEqual(result["status"], 0, result)
         self.assertEqual(
@@ -91,12 +95,18 @@ class ContainerTests(unittest.TestCase):
             },
         )
 
-    def test_network_is_available_without_grants(self):
+    def test_network_is_offline_by_default(self):
+        result = self.run_command('python3 -c "import socket; print(socket.if_nameindex())"')
+        self.assertEqual(result["status"], 0, result)
+        self.assertEqual(result["output"].strip(), "[(1, 'lo')]")
+
+    def test_network_is_available_with_grant(self):
         result = self.run_command(
             'python3 -c "import urllib.request; '
             "r=urllib.request.urlopen('https://example.com',timeout=15); "
             "assert r.status==200; assert b'Example Domain' in r.read(65536); "
-            "print('NETWORK_OK')\""
+            "print('NETWORK_OK')\"",
+            network=True,
         )
         self.assertEqual(result["status"], 0, result)
         self.assertIn("NETWORK_OK", result["output"])
@@ -137,11 +147,44 @@ class ContainerTests(unittest.TestCase):
             self.assertNotIn("OUTSIDE-SENTINEL", result["output"])
         result = self.run_command("touch /etc/ragent-forbidden")
         self.assertNotEqual(result["status"], 0)
-        self.assertIn("Read-only file system", result["output"])
+        self.assertFalse(result["invoked"])
+        self.assertIn("超出授权工作区", result["output"])
+
+    def test_explicit_paths_outside_workspace_are_rejected_before_execution(self):
+        with tempfile.NamedTemporaryFile(mode="w") as outside:
+            outside.write("OUTSIDE-SENTINEL")
+            outside.flush()
+            (self.root / "escape").symlink_to(Path(outside.name).parent)
+            for command in (
+                "ls -la /etc 2>&1 | head -60",
+                f"rm -- {outside.name}",
+                f"ls escape/{Path(outside.name).name}",
+                "printf '%s' test > ../ragent-forbidden",
+            ):
+                with self.subTest(command=command):
+                    result = self.run_command(command)
+                    self.assertFalse(result["invoked"])
+                    self.assertIn("超出授权工作区", result["output"])
+            self.assertEqual(Path(outside.name).read_text(), "OUTSIDE-SENTINEL")
+
+    def test_container_keeps_original_workspace_path_and_user(self):
+        output = self.root / "local"
+        command = f"touch -- {shlex.quote(str(output))} && pwd && whoami && id -u && id -g"
+        result = self.run_command(command)
+        self.assertEqual(result["status"], 0, result)
+        expected = [
+            str(self.root),
+            pwd.getpwuid(os.getuid()).pw_name,
+            str(os.getuid()),
+            str(os.getgid()),
+        ]
+        self.assertEqual(result["output"].splitlines(), expected)
+        self.assertEqual(output.stat().st_uid, os.getuid())
+        self.assertEqual(output.stat().st_gid, os.getgid())
 
     def test_cancel_reaps_container_before_late_write(self):
         process = subprocess.Popen(
-            [FIXTURE, str(self.root), "touch started; sleep 30; touch MUST-NOT", SOCKET],
+            [FIXTURE, str(self.root), "touch started; sleep 30; touch MUST-NOT"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

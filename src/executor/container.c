@@ -79,8 +79,7 @@ static void destroy_arguments(Arguments *arguments)
     }
 }
 
-static int docker(const char *socket,
-    char *const command[],
+static int podman(char *const command[],
     unsigned timeout,
     int64_t deadline,
     CommandMonitor monitor,
@@ -88,20 +87,15 @@ static int docker(const char *socket,
     const volatile sig_atomic_t *cancelled,
     CommandResult *result)
 {
-    char endpoint[512];
-    if (strlen(socket) > 480) {
-        return -1;
-    }
-    snprintf(endpoint, sizeof(endpoint), "unix://%s", socket);
-    char *argv[ARGUMENT_LIMIT] = { "docker", "--host", endpoint };
-    size_t used = 3;
+    char *argv[ARGUMENT_LIMIT] = { "podman", "--remote=false" };
+    size_t used = 2;
     for (size_t index = 0; command[index] != NULL; ++index) {
         if (used >= ARGUMENT_LIMIT - 1) {
             return -1;
         }
         argv[used++] = command[index];
     }
-    return command_capture_monitored("/usr/bin/docker",
+    return command_capture_monitored("/usr/bin/podman",
         argv,
         NULL,
         0,
@@ -129,42 +123,6 @@ static bool cleanup_progress(void *context)
     return true;
 }
 
-static bool rootless(const char *socket, int64_t deadline, CommandMonitor monitor,
-    void *context, const volatile sig_atomic_t *cancelled)
-{
-    struct stat info;
-    if (stat(socket, &info) != 0 || !S_ISSOCK(info.st_mode) || info.st_uid != getuid()
-        || getuid() == 0) {
-        return false;
-    }
-    CommandResult result;
-    char *command[] = { "info", "--format", "{{json .}}", NULL };
-    if (docker(socket, command, 5000, deadline, monitor, context, cancelled, &result) != 0) {
-        return false;
-    }
-    json_object *object
-        = json_parse_object((const unsigned char *)result.output, result.output_length);
-    if (object == NULL) {
-        return false;
-    }
-    json_object *options = json_object_object_get(object, "SecurityOptions");
-    bool found = false;
-    bool seccomp = false;
-    if (json_object_is_type(options, json_type_array)) {
-        for (size_t index = 0; index < json_object_array_length(options); ++index) {
-            const char *value = json_object_get_string(json_object_array_get_idx(options, index));
-            found = found || strncmp(value, "name=rootless", 13) == 0;
-            seccomp = seccomp || strncmp(value, "name=seccomp", 12) == 0;
-        }
-    }
-    const char *version = json_object_get_string(json_object_object_get(object, "CgroupVersion"));
-    const char *driver = json_object_get_string(json_object_object_get(object, "CgroupDriver"));
-    bool ok = found && seccomp && version != NULL && strcmp(version, "2") == 0 && driver != NULL
-        && strcmp(driver, "systemd") == 0;
-    json_object_put(object);
-    return ok;
-}
-
 static char *mount_spec(const char *source, const char *target, bool readonly)
 {
     size_t capacity = 2 * (strlen(source) + strlen(target)) + 80;
@@ -188,22 +146,30 @@ static char *mount_spec(const char *source, const char *target, bool readonly)
         }
         *output++ = *input;
     }
-    strcpy(output, readonly ? "\",readonly" : "\"");
+    strcpy(output, readonly ? "\",readonly,bind-nonrecursive" : "\"");
     return spec;
 }
 
 /* 命令不能通过未遮蔽的硬链接改写工作区外的同一inode。 */
 static int masks(Arguments *arguments,
     int directory,
+    const char *mount_path,
     const char *relative,
     const char *empty,
     const char *blocked,
     const struct stat *trusted,
-    unsigned depth)
+    unsigned depth,
+    unsigned *resource_budget)
 {
     if (depth > 256) {
         errno = E2BIG;
         return -1;
+    }
+    if (resource_budget != NULL) {
+        struct stat info;
+        if (fstat(directory, &info) != 0 || info.st_uid != 0 || (info.st_mode & 0022) != 0) {
+            return -1;
+        }
     }
     int copy = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (copy < 0) {
@@ -227,6 +193,13 @@ static int masks(Arguments *arguments,
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
+        if (resource_budget != NULL) {
+            if (*resource_budget == 0) {
+                status = -1;
+                break;
+            }
+            --*resource_budget;
+        }
         char path[4096];
         int length = snprintf(path, sizeof(path), "%s/%s", relative, entry->d_name);
         struct stat info;
@@ -239,9 +212,14 @@ static int masks(Arguments *arguments,
             || (S_ISREG(info.st_mode) && info.st_nlink > 1)
             || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode) && !S_ISLNK(info.st_mode))
             || (info.st_dev == trusted->st_dev && info.st_ino == trusted->st_ino);
+        if (resource_budget != NULL && (strchr(entry->d_name, '=') != NULL ||
+            (protected && S_ISLNK(info.st_mode)))) {
+            status = -1;
+            break;
+        }
         if (protected && !S_ISLNK(info.st_mode)) {
             char target[8192];
-            if (snprintf(target, sizeof(target), "/workspace%s", path) >= (int)sizeof(target)) {
+            if (snprintf(target, sizeof(target), "%s%s", mount_path, path) >= (int)sizeof(target)) {
                 status = -1;
                 break;
             }
@@ -259,13 +237,17 @@ static int masks(Arguments *arguments,
                 break;
             }
         } else if (S_ISDIR(info.st_mode)) {
-            int child
-                = openat(directory, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct open_how how = {
+                .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                .resolve = resource_budget != NULL ? RESOLVE_NO_XDEV : 0,
+            };
+            int child = syscall(SYS_openat2, directory, entry->d_name, &how, sizeof(how));
             if (child < 0) {
                 status = -1;
                 break;
             }
-            status = masks(arguments, child, path, empty, blocked, trusted, depth + 1);
+            status = masks(arguments, child, mount_path, path, empty, blocked, trusted, depth + 1,
+                resource_budget);
             close(child);
             if (status != 0) {
                 break;
@@ -276,30 +258,40 @@ static int masks(Arguments *arguments,
     return status;
 }
 
+static const char *image_id(const char *value)
+{
+    const char *hash = strncmp(value, "sha256:", 7) == 0 ? value + 7 : value;
+    if (strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64) {
+        return NULL;
+    }
+    return hash;
+}
+
 bool container_resolve_image(
-    const char *socket, char image[72], CommandMonitor monitor, void *context,
+    char image[72], CommandMonitor monitor, void *context,
     const volatile sig_atomic_t *cancelled)
 {
-    if (!rootless(socket, 0, monitor, context, cancelled)) {
+    if (getuid() == 0 || geteuid() == 0) {
         return false;
     }
     CommandResult result;
     char *inspect[] = {
         "image",
         "inspect",
-        "ragent-command-sandbox:v3",
+        "localhost/ragent-command-sandbox:v4",
         "--format",
         "{{.Id}}",
         NULL,
     };
-    if (docker(socket, inspect, 5000, 0, monitor, context, cancelled, &result) != 0) {
+    if (podman(inspect, 15000, 0, monitor, context, cancelled, &result) != 0) {
         return false;
     }
     result.output[strcspn(result.output, "\r\n")] = '\0';
-    if (strlen(result.output) != 71 || strncmp(result.output, "sha256:", 7) != 0) {
+    const char *hash = image_id(result.output);
+    if (hash == NULL) {
         return false;
     }
-    memcpy(image, result.output, 72);
+    memcpy(image, hash, 65);
     return true;
 }
 
@@ -316,8 +308,7 @@ static int failed(CommandResult *result, const char *text)
 int container_command(const char *command,
     int workspace,
     const char *cwd,
-    const char *socket,
-    const char *expected_image,
+    const char *expected_image, bool allow_network, int resource_fd,
     int64_t deadline,
     CommandMonitor monitor,
     void *context,
@@ -328,9 +319,6 @@ int container_command(const char *command,
     CommandResult *result = &outcome->command;
     if (deadline <= 0) {
         deadline = command_now_ms() + COMMAND_CONTAINER_TIMEOUT_MS;
-    }
-    if (!rootless(socket, deadline, monitor, context, cancelled)) {
-        return failed(result, "rootless隔离、seccomp或cgroup不可用，未执行");
     }
     struct stat root;
     if (fstat(workspace, &root) != 0 || !S_ISDIR(root.st_mode)) {
@@ -361,32 +349,50 @@ int container_command(const char *command,
         || (trusted.st_dev == root.st_dev && trusted.st_ino == root.st_ino)) {
         return failed(result, "不能将执行器安装目录本身作为工作区，未执行");
     }
-    json_object *policy = command_policy(command);
+    char reference[128];
+    char actual[4096];
+    char directory[4096];
+    snprintf(reference, sizeof(reference), "/proc/self/fd/%d", workspace);
+    ssize_t actual_length = readlink(reference, actual, sizeof(actual) - 1);
+    if (actual_length < 0 || (size_t)actual_length >= sizeof(actual) - 1) {
+        return failed(result, "无法解析授权工作区，未执行");
+    }
+    actual[actual_length] = '\0';
+    if (policy_workspace_reserved(actual)) {
+        return failed(result, "不能将系统控制目录作为命令工作区，未执行");
+    }
+    json_object *policy = command_workspace_policy(command, workspace, actual, cwd);
+    json_object *denial = json_object_object_get(policy, "denial_reason");
     bool valid = json_object_get_int(json_object_object_get(policy, "level")) >= 2
-        && json_object_object_get(policy, "denial_reason") == NULL;
-    bool offline = json_object_object_get(policy, "direct_argv") != NULL;
+        && denial == NULL;
+    bool exact = json_object_object_get(policy, "direct_argv") != NULL;
+    if (!valid || (resource_fd >= 0 && exact)) {
+        int status = failed(result, denial == NULL ?
+            "该入口仅接受通过策略分析且已获本地批准的容器命令" : json_object_get_string(denial));
+        json_object_put(policy);
+        return status;
+    }
     json_object_put(policy);
-    if (!valid) {
-        return failed(result, "该入口仅接受通过策略分析且已获本地批准的容器命令");
+    if (getuid() == 0 || geteuid() == 0) {
+        return failed(result, "命令沙箱须以普通用户启动，未执行");
     }
     CommandResult captured;
     char *inspect[] = {
         "image",
         "inspect",
-        "ragent-command-sandbox:v3",
+        "localhost/ragent-command-sandbox:v4",
         "--format",
         "{{.Id}}",
         NULL,
     };
-    if (docker(socket, inspect, 5000, deadline, monitor, context, cancelled, &captured) != 0) {
+    if (podman(inspect, 15000, deadline, monitor, context, cancelled, &captured) != 0) {
         return failed(result, "命令运行镜像不可用，请先部署，未执行");
     }
     captured.output[strcspn(captured.output, "\r\n")] = '\0';
-    char image[80];
-    if (strlen(captured.output) != 71 || strncmp(captured.output, "sha256:", 7) != 0) {
+    const char *image = image_id(captured.output);
+    if (image == NULL) {
         return failed(result, "命令运行镜像身份非法，未执行");
     }
-    strcpy(image, captured.output);
     if (expected_image != NULL && strcmp(image, expected_image) != 0) {
         return failed(result, "命令运行镜像在确认后发生变化，批准失效，未执行");
     }
@@ -425,33 +431,27 @@ int container_command(const char *command,
     for (size_t index = 0; index < sizeof(random); ++index) {
         snprintf(name + 15 + index * 2, 3, "%02x", random[index]);
     }
-    char reference[128];
-    char actual[4096];
-    char directory[4096];
-    snprintf(reference, sizeof(reference), "/proc/self/fd/%d", workspace);
-    ssize_t actual_length = readlink(reference, actual, sizeof(actual) - 1);
-    if (actual_length < 0 || (size_t)actual_length >= sizeof(actual) - 1) {
-        unlink(blocked);
-        rmdir(empty);
-        rmdir(temporary);
-        return failed(result, "无法解析授权工作区，未执行");
-    }
-    actual[actual_length] = '\0';
-    char *source = mount_spec(actual, "/workspace", false);
+    char *source = mount_spec(actual, actual, false);
     if (source == NULL) {
         unlink(blocked);
         rmdir(empty);
         rmdir(temporary);
         return failed(result, "无法构造工作区挂载，未执行");
     }
-    if (snprintf(directory, sizeof(directory), "/workspace/%s", cwd) >= (int)sizeof(directory)) {
+    if (snprintf(directory, sizeof(directory), "%s/%s", actual, cwd) >= (int)sizeof(directory)) {
         unlink(blocked);
         rmdir(empty);
         rmdir(temporary);
         free(source);
         return failed(result, "工作目录过长，未执行");
     }
+    char package_directory[8192];
+    snprintf(package_directory, sizeof(package_directory),
+        "PYTHONUSERBASE=%s/.ragent-packages/python", actual);
     Arguments create = { 0 };
+    char identity[64];
+    snprintf(identity, sizeof(identity), "%lu:%lu", (unsigned long)getuid(),
+        (unsigned long)getgid());
     const char *fixed[] = {
         "create",
         "--name",
@@ -459,10 +459,20 @@ int container_command(const char *command,
         "--label",
         "org.ragent.command=true",
         "--network",
-        offline ? "none" : "bridge",
+        allow_network && !exact ? "slirp4netns" : "none",
         "--read-only",
+        "--read-only-tmpfs=false",
+        "--pull=never",
+        "--userns=keep-id",
         "--user",
-        "0:0",
+        identity,
+        "--http-proxy=false",
+        "--env",
+        "HOME=/tmp",
+        "--workdir",
+        actual,
+        "--env",
+        package_directory,
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -477,8 +487,6 @@ int container_command(const char *command,
         "128",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
-        "--tmpfs",
-        "/root:rw,nosuid,nodev,size=16m,mode=0700",
         "--mount",
         source,
         NULL,
@@ -491,11 +499,36 @@ int container_command(const char *command,
         }
     }
     free(source);
-    if (status == 0 && !offline) {
+    if (status == 0 && allow_network && !exact) {
         status = append_proxy_environment(&create);
     }
+    struct stat resource_info = {0};
+    if (status == 0 && resource_fd >= 0) {
+        /* 按审批时固定的目录挂载，启动后再从容器内核实设备、inode 和只读标志。 */
+        char link[64];
+        char resource_source[4096];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", resource_fd);
+        ssize_t length = readlink(link, resource_source, sizeof(resource_source) - 1);
+        char *spec = NULL;
+        if (length > 0 && (size_t)length < sizeof(resource_source) - 1) {
+            resource_source[length] = '\0';
+            if (policy_tool_directory(resource_source)) {
+                spec = mount_spec(resource_source, "/mnt/ragent-input", true);
+            }
+        }
+        if (spec == NULL || fstat(resource_fd, &resource_info) != 0 ||
+            append(&create, "--mount") != 0 || append(&create, spec) != 0) {
+            status = -1;
+        }
+        free(spec);
+        if (status == 0) {
+            unsigned budget = 32768;
+            status = masks(&create, resource_fd, "/mnt/ragent-input", "", empty, blocked,
+                &trusted, 0, &budget);
+        }
+    }
     if (status == 0) {
-        status = masks(&create, workspace, "", empty, blocked, &trusted, 0);
+        status = masks(&create, workspace, actual, "", empty, blocked, &trusted, 0, NULL);
     }
     if (status != 0) {
         destroy_arguments(&create);
@@ -539,7 +572,7 @@ int container_command(const char *command,
         failed(result, "无法完成本次授权与隔离配置，未执行");
         goto cleanup;
     }
-    status = docker(socket, create.values, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
+    status = podman(create.values, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
         monitor, context, cancelled, &captured);
     destroy_arguments(&create);
     if (status != 0) {
@@ -548,25 +581,31 @@ int container_command(const char *command,
     }
     // 准备阶段共用请求剩余时限，避免冷启动被额外的10秒上限提前中断。
     char *start[] = { "start", name, NULL };
-    if (docker(socket, start, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
+    if (podman(start, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
             monitor, context, cancelled, &captured) != 0) {
         failed(result, "容器启动失败，未执行");
         status = -1;
         goto cleanup;
     }
     const char *probe = "import os,json,pathlib\n"
-                        "s=os.stat('/workspace');v=os.statvfs('/')\n"
+                        "s=os.stat('.');v=os.statvfs('/')\n"
                         "p=pathlib.Path('/sys/fs/cgroup')\n"
                         "state=pathlib.Path('/proc/self/status').read_text()\n"
-                        "ok=os.getuid()==0 and bool(v.f_flag & os.ST_RDONLY)\n"
+                        "ok=os.getuid()>0 and bool(v.f_flag & os.ST_RDONLY)\n"
                         "ok=ok and 'CapEff:\\t0000000000000000' in state\n"
                         "ok=ok and 'NoNewPrivs:\\t1' in state and 'Seccomp:\\t2' in state\n"
                         "ok=ok and (p/'memory.max').read_text().strip()=='536870912'\n"
                         "ok=ok and (p/'pids.max').read_text().strip()=='128'\n"
                         "ok=ok and (p/'cpu.max').read_text().strip()=='100000 100000'\n"
-                        "print(json.dumps({'ok':bool(ok),'device':s.st_dev,'inode':s.st_ino}))\n";
+                        "r=pathlib.Path('/mnt/ragent-input')\n"
+                        "resource=r.stat() if r.is_dir() else None\n"
+                        "ro=bool(os.statvfs(r).f_flag & os.ST_RDONLY) if resource else False\n"
+                        "print(json.dumps(dict(ok=bool(ok),device=s.st_dev,inode=s.st_ino,"
+                        "resource_dev=resource.st_dev if resource else 0,"
+                        "resource_ino=resource.st_ino if resource else 0,resource_ro=ro,"
+                        "uid=os.getuid(),gid=os.getgid())))\n";
     char *check[] = { "exec", name, "/usr/bin/python3", "-I", "-S", "-c", (char *)probe, NULL };
-    if (docker(socket, check, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
+    if (podman(check, COMMAND_CONTAINER_TIMEOUT_MS, deadline,
             monitor, context, cancelled, &captured) != 0) {
         failed(result, "隔离探针不可用，未执行");
         status = -1;
@@ -576,10 +615,19 @@ int container_command(const char *command,
         = json_parse_object((const unsigned char *)captured.output, captured.output_length);
     bool matched = verified != NULL
         && json_object_get_boolean(json_object_object_get(verified, "ok"))
+        && json_object_get_int64(json_object_object_get(verified, "uid")) == getuid()
+        && json_object_get_int64(json_object_object_get(verified, "gid")) == getgid()
         && (uint64_t)json_object_get_int64(json_object_object_get(verified, "device"))
             == root.st_dev
         && (uint64_t)json_object_get_int64(json_object_object_get(verified, "inode"))
             == root.st_ino;
+    if (matched && resource_fd >= 0) {
+        matched = json_object_get_boolean(json_object_object_get(verified, "resource_ro")) &&
+            json_object_get_uint64(json_object_object_get(verified, "resource_dev")) ==
+                (uint64_t)resource_info.st_dev &&
+            json_object_get_uint64(json_object_object_get(verified, "resource_ino")) ==
+                (uint64_t)resource_info.st_ino;
+    }
     if (verified != NULL) {
         json_object_put(verified);
     }
@@ -603,30 +651,38 @@ int container_command(const char *command,
         status = -1;
         goto cleanup;
     }
-    outcome->invoked = true;
-    char endpoint[512];
-    snprintf(endpoint, sizeof(endpoint), "unix://%s", socket);
-    char *argv[48] = { "docker", "--host", endpoint };
-    size_t argument_count = 3;
-    policy = offline ? command_policy(command) : NULL;
+    char *argv[48] = { "podman", "--remote=false" };
+    size_t argument_count = 2;
+    policy = exact ? command_workspace_policy(command, workspace, actual, cwd) : NULL;
     json_object *direct = json_object_object_get(policy, "direct_argv");
-    if (offline && direct == NULL) {
+    if (exact && direct == NULL) {
         json_object_put(policy);
         outcome->invoked = false;
         failed(result, "免确认规则已失效，未执行");
         status = -1;
         goto cleanup;
     }
-    for (size_t index = 0; execute[index] != NULL && (!offline || index < 4); ++index) {
+    for (size_t index = 0; execute[index] != NULL && (!exact || index < 4); ++index) {
         argv[argument_count++] = execute[index];
     }
-    if (offline) {
+    if (exact) {
         for (size_t index = 0; index < json_object_array_length(direct); ++index) {
             argv[argument_count++] = (char *)json_object_get_string(
                 json_object_array_get_idx(direct, index));
         }
     }
-    status = command_capture_monitored("/usr/bin/docker",
+    char *with_resource = NULL;
+    if (resource_fd >= 0) {
+        if (asprintf(&with_resource, "export RAGENT_INPUT=/mnt/ragent-input "
+                "PATH=/mnt/ragent-input/bin:$PATH\n%s", command) < 0) {
+            failed(result, "无法建立只读目录环境，未执行");
+            status = -1;
+            goto cleanup;
+        }
+        argv[argument_count - 1] = with_resource;
+    }
+    outcome->invoked = true;
+    status = command_capture_monitored("/usr/bin/podman",
         argv,
         NULL,
         0,
@@ -637,6 +693,7 @@ int container_command(const char *command,
         context,
         cancelled,
         result);
+    free(with_resource);
     json_object_put(policy);
 cleanup: {
     volatile sig_atomic_t cleanup_cancelled = 0;
@@ -644,14 +701,9 @@ cleanup: {
         .monitor = monitor,
         .context = context,
     };
-    char *remove[] = { "rm", "--force", name, NULL };
-    if (docker(socket, remove, 15000, 0,
-            cleanup_progress, &progress, &cleanup_cancelled, &captured) != 0) {
-        char *check[] = { "container", "inspect", name, NULL };
-        int inspected = docker(socket, check, 5000, 0,
-            cleanup_progress, &progress, &cleanup_cancelled, &captured);
-        outcome->cleanup_failed = inspected == 0 || strstr(captured.output, "No such") == NULL;
-    }
+    char *remove[] = { "rm", "--force", "--time=0", "--ignore", name, NULL };
+    outcome->cleanup_failed = podman(remove, 15000, 0,
+        cleanup_progress, &progress, &cleanup_cancelled, &captured) != 0;
 }
     // 资源清理未完成时保留所有者记录，客户端退出后由独立回收服务继续清理。
     if (outcome->cleanup_failed) {

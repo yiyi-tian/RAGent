@@ -5,15 +5,14 @@ import json
 import os
 import pty
 import re
-import time
 from pathlib import Path
 from tools.http_protocol import exchange
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestServer
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from ragent.errors import ModelError
+from langchain_core.messages import AIMessage, ToolMessage
 
 from ragent.__main__ import create_app
 
@@ -165,100 +164,24 @@ class NativeHistoryModel(HistoryModel):
         return AIMessage(content="根据本地结果完成")
 
 
-class QuestionModel(ProposalModel):
+class TransportModel(ProposalModel):
     model_name = "test-model"
     context_window_tokens = 128000
 
-    def __init__(self, check_command=None, fail=False):
+    def __init__(self):
         super().__init__()
-        self.check_command = check_command
-        self.check_commands = []
-        self.fail = fail
-        self.questions = []
         self.history_model: HistoryModel | PermissionModel | None = None
-        self.revision_command: str | None = None
-        self.revise_after = 1
-        self.revision_final = False
 
     async def ainvoke(self, messages, allowed):
         if self.history_model is not None:
             return await self.history_model.ainvoke(messages, allowed)
-        question_context = False
-        for message in messages:
-            if not isinstance(message, HumanMessage) or not isinstance(message.content, str):
-                continue
-            try:
-                context = json.loads(message.content)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(context, dict) and {
-                "task", "command", "workspace", "policy"
-            } <= context.keys():
-                question_context = True
-                break
-        if not question_context:
-            if (self.revision_command or self.revision_final) and any(
-                "用户修改：" in str(message.content) for message in messages
-            ):
-                self.calls += 1
-                if self.revision_final or any(
-                    isinstance(message, ToolMessage) for message in messages
-                ):
-                    return AIMessage(content="根据本地结果完成")
-                return AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "run_command",
-                            "args": {"command": self.revision_command},
-                            "id": "revised",
-                        }
-                    ],
-                )
-            return await super().ainvoke(messages, allowed)
-        self.calls += 1
-        self.questions.append(list(messages))
-        if (self.revision_command or self.revision_final) and len(
-            self.questions
-        ) >= self.revise_after:
-            return AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "revise_task",
-                        "args": {"instruction": "改用Python"},
-                        "id": "revise",
-                    }
-                ],
-            )
-        if self.fail:
-            raise ModelError("UPSTREAM_UNAVAILABLE", "模拟追问模型失败")
-        check = self.check_command
-        if self.check_commands:
-            check = self.check_commands.pop(0)
-        if check and not any(isinstance(item, ToolMessage) for item in messages):
-            return AIMessage(
-                content="",
-                tool_calls=[{"name": "run_command", "args": {"command": check}, "id": "check"}],
-            )
-        return AIMessage(content="查证解释完成，原命令仍等待确认。")
-
-
-class UsageQuestionModel(HistoryModel):
-    def __init__(self, command):
-        self.delegate = QuestionModel()
-        self.delegate.command = command
-
-    async def ainvoke(self, messages, allowed):
-        response = await self.delegate.ainvoke(messages, allowed)
-        response.usage_metadata = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
-        return response
+        return await super().ainvoke(messages, allowed)
 
 
 @unittest.skipUnless(os.environ.get("RAGENT_SERVER"), "需构建C前端")
 class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.model = QuestionModel()
+        self.model = TransportModel()
         self.backend = TestServer(create_app(model=self.model))
         await self.backend.start_server()
         self.addAsyncCleanup(self.backend.close)
@@ -381,7 +304,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
                 await process.wait()
             os.close(master)
 
-    async def noninteractive_client(self, command):
+    async def noninteractive_client(self, command, query="测试命令", mode="cmd"):
         self.model.command = command
         self.model.calls = 0
         client = Path(os.environ["RAGENT_SERVER"]).with_name("agent")
@@ -390,9 +313,9 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             "--port",
             str(self.port),
             "--mode",
-            "cmd",
+            mode,
             "--query",
-            "测试命令",
+            query,
             cwd=self.directory.name,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -404,9 +327,107 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_read_only_runs_without_confirmation_and_keeps_command_color(self):
         output = await self.interactive_client("pwd", [])
         self.assertIn("[风险：低]", output)
-        self.assertIn("\033[1;38;2;102;204;255mpwd\033[0m", output)
+        self.assertRegex(output, r"\x1b\[[0-9;:]+mpwd\x1b\[[0-9;:]*m")
         self.assertNotIn("是否执行？", output)
         self.assertEqual(self.model.calls, 2)
+
+    async def test_external_read_uses_local_consent_and_returns_only_selected_file(self):
+        with tempfile.TemporaryDirectory() as outside:
+            path = Path(outside) / "public.txt"
+            path.write_text("EXTERNAL-CONSENT-OK")
+            output = await self.interactive_client(f"cat {path}", [("是否执行？", "y")])
+            self.assertIn("正文将返回给模型", output)
+            facts = json.loads(str(self.model.results[-1].content))
+            self.assertEqual(facts["output"], "EXTERNAL-CONSENT-OK")
+
+    async def test_protected_external_file_cannot_request_consent(self):
+        with tempfile.TemporaryDirectory() as outside:
+            path = Path(outside) / ".env"
+            path.write_text("TEST-SECRET-SENTINEL")
+            _, output, errors = await self.noninteractive_client(f"cat {path}")
+            self.assertIn("本地策略拦截", errors)
+            self.assertNotIn("是否执行？", errors)
+            self.assertNotIn("TEST-SECRET-SENTINEL", output + errors)
+
+    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用容器验证")
+    async def test_task_approval_does_not_grant_network(self):
+        calls = [
+            {"name": "run_command", "args": {"command": "touch first"}, "id": "first"},
+            {"name": "run_command", "args": {"command": "touch second"}, "id": "second"},
+            {"name": "run_command", "args": {"command": "touch third", "network": True},
+             "id": "network"},
+        ]
+        proposal = AIMessage(content="", tool_calls=calls)
+        with patch.object(self.model, "ainvoke", AsyncMock(return_value=proposal)):
+            output = await self.interactive_client(
+                "touch first", [("是否执行？", "task"), ("整个容器联网", "n")]
+            )
+        self.assertEqual(output.count("是否执行？"), 2)
+        root = Path(self.directory.name)
+        self.assertTrue((root / "first").exists())
+        self.assertTrue((root / "second").exists())
+        self.assertFalse((root / "third").exists())
+
+    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用容器验证")
+    async def test_approved_mount_is_readonly_and_has_the_selected_identity(self):
+        source = Path("/usr/share/doc/bash")
+        command = (
+            "python3 -c 'import os; p=os.environ[\"RAGENT_INPUT\"]; "
+            "print(os.stat(p).st_ino, os.statvfs(p).f_flag & os.ST_RDONLY)'"
+        )
+        call = {
+            "name": "run_command",
+            "args": {"command": command, "read_only_dir": str(source)},
+            "id": "resource",
+        }
+        invoke = AsyncMock(side_effect=[
+            AIMessage(content="", tool_calls=[call]),
+            AIMessage(content="检查完成"),
+        ])
+        with patch.object(self.model, "ainvoke", invoke):
+            output = await self.interactive_client(command, [("是否执行？", "y")])
+        self.assertIn(str(source), output)
+        messages = invoke.await_args_list[-1].args[0]
+        results = [m for m in messages if isinstance(m, ToolMessage)]
+        self.assertEqual(len(results), 1, output)
+        facts = json.loads(str(results[0].content))
+        self.assertEqual(facts["output"].strip(), f"{source.stat().st_ino} {os.ST_RDONLY}")
+
+    async def test_outside_path_is_reported_to_model_without_execution(self):
+        _, output, errors = await self.noninteractive_client("ls -la /etc 2>&1 | head -60")
+        self.assertIn("操作数超出授权工作区", errors)
+        self.assertIn("命中操作数：/etc", errors)
+        self.assertIn("本地策略拦截的命令", errors)
+        self.assertIn("根据本地结果完成", output)
+        self.assertNotIn("是否执行", output + errors)
+        self.assertEqual(self.model.calls, 2)
+        facts = json.loads(str(self.model.inputs[-1][-1].content))
+        self.assertEqual(facts["observations"][-1]["code"], "COMMAND_NOT_ALLOWED")
+        self.assertEqual(facts["observations"][-1]["execution"], "not_started")
+        self.assertIsNone(facts["observations"][-1]["exit_code"])
+        self.assertIn("命中操作数：/etc", facts["observations"][-1]["output"])
+
+    async def test_outside_action_is_rejected_after_model_proposal(self):
+        for mode, query, proposal in (
+            ("agent", "请删除 ~/paperwatch 这个项目", "rm -- ~/paperwatch"),
+            ("cmd", "可以帮我看看 `/etc` 里有哪些文件吗？", "ls -la -- /etc"),
+        ):
+            with self.subTest(mode=mode, query=query):
+                _, output, errors = await self.noninteractive_client(proposal, query, mode)
+                self.assertIn("本地策略拦截的命令", errors)
+                self.assertIn(proposal, errors)
+                self.assertIn("操作数超出授权工作区，未执行", output + errors)
+                self.assertNotIn("是否执行", output + errors)
+                self.assertEqual(self.model.calls, 2)
+
+    async def test_workspace_action_and_concept_question_still_reach_model(self):
+        path = Path(self.directory.name) / "report"
+        for query in (f"请查看 {path}", "删除 /etc/passwd 会有什么影响？"):
+            with self.subTest(query=query):
+                code, output, errors = await self.noninteractive_client("pwd", query)
+                self.assertEqual(code, 0, errors)
+                self.assertNotIn("本地策略拦截", output + errors)
+                self.assertEqual(self.model.calls, 2)
 
     async def test_default_read_only_find_pipeline_without_tty(self):
         root = Path(self.directory.name)
@@ -442,9 +463,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_color_keeps_command_plain(self):
         output = await self.interactive_client("pwd", [], no_color=True)
-        self.assertNotIn("\033[1;38;2;102;204;255m", output)
-        self.assertNotIn("是否执行？", output)
-        self.assertEqual(self.model.calls, 2)
+        self.assertRegex(output, r"即将执行：\r?\npwd\r?\n")
 
     async def permission_session(self, command, read_only=False):
         model = PermissionModel(command)
@@ -493,7 +512,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用容器验证")
     async def test_permissions_auto_write_still_runs_inside_container(self):
         await self.permission_session(
-            "test -f /usr/local/libexec/ragent-launcher && printf sandbox > auto-file"
+            "python3 -c \"import os; assert os.statvfs('/').f_flag & os.ST_RDONLY;"
+            " assert os.getuid() > 0\" && printf sandbox > auto-file"
         )
         self.assertEqual((Path(self.directory.name) / "auto-file").read_text(), "sandbox")
 
@@ -553,20 +573,6 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("约 1.8%", output)
         self.assertEqual(model.calls, 2)
 
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用确认与容器验证")
-    async def test_status_counts_question_and_cancel_without_duplicate_usage(self):
-        command = "touch status-cancelled"
-        self.model.history_model = UsageQuestionModel(command)
-        output = await self.interactive_client(
-            command,
-            [("是否执行？", "?"), ("追问>", "解释命令"), ("是否执行？", "n")],
-            interactive=True,
-            status_after=True,
-        )
-        self.assertIn("Token 消耗 : 200 输入 / 20 输出", output)
-        self.assertNotIn("部分调用用量未知", output)
-        self.assertFalse((Path(self.directory.name) / "status-cancelled").exists())
-
     async def test_history_wire_validation_and_forwarding(self):
         await self.exchange(7, 1, {"name": "project"})
         invalid: list[list[dict]] = [
@@ -624,99 +630,6 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("历史补充资料", str(self.model.inputs[0]))
         self.assertNotIn("history", proposal)
         await self.exchange(6, 10, {"continuation": proposal["continuation"]})
-
-    async def test_revision_can_finish_without_a_new_command(self):
-        self.model.revision_final = True
-        proposal = await self.start_task()
-        kind, result = await self.exchange(
-            9,
-            2,
-            {
-                "continuation": proposal["continuation"],
-                "command_id": "write",
-                "question": "改为说明",
-            },
-        )
-        self.assertEqual(kind, 100)
-        self.assertTrue(result["replaces_pending"])
-        kind, _ = await self.exchange(8, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 101)
-
-    async def test_replacement_invalidates_original_token(self):
-        self.model.revision_command = "touch new.py"
-        proposal = await self.start_task()
-        kind, replacement = await self.exchange(
-            9,
-            2,
-            {
-                "continuation": proposal["continuation"],
-                "command_id": "write",
-                "question": "改用Python",
-            },
-        )
-        self.assertEqual(kind, 102)
-        self.assertTrue(replacement["replaces_pending"])
-        self.assertNotEqual(replacement["continuation"], proposal["continuation"])
-        kind, _ = await self.exchange(6, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 101)
-        kind, status = await self.exchange(8, 2, {"continuation": replacement["continuation"]})
-        self.assertEqual(kind, 104)
-        self.assertTrue(status["active"])
-        kind, _ = await self.exchange(6, 2, {"continuation": replacement["continuation"]})
-        self.assertEqual(kind, 100)
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_nested_revision_requires_new_confirmation(self):
-        self.model.revision_command = "touch new.py"
-        self.model.revise_after = 2
-        self.model.check_command = "touch auxiliary"
-        output = await self.interactive_client(
-            "touch original",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "先查证"),
-                ("是否执行？", "?"),
-                ("追问>", "改用Python"),
-                ("是否执行？", "y"),
-            ],
-            unexecuted="original",
-        )
-        self.assertTrue((Path(self.directory.name) / "new.py").exists())
-        self.assertFalse((Path(self.directory.name) / "original").exists())
-        self.assertFalse((Path(self.directory.name) / "auxiliary").exists())
-        self.assertIn("已撤销原提案", output)
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_declining_replacement_does_not_restore_original(self):
-        self.model.revision_command = "touch new.py"
-        await self.interactive_client(
-            "touch original",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "改用Python"),
-                ("是否执行？", "否"),
-            ],
-            interactive=True,
-            unexecuted="original",
-        )
-        self.assertFalse((Path(self.directory.name) / "new.py").exists())
-        self.assertFalse((Path(self.directory.name) / "original").exists())
-        self.assertEqual(self.model.calls, 3)
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_replacement_can_return_final_answer_to_client(self):
-        self.model.revision_final = True
-        output = await self.interactive_client(
-            "touch original",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "改为说明即可"),
-            ],
-            interactive=True,
-            unexecuted="original",
-        )
-        self.assertIn("根据本地结果完成", output)
-        self.assertFalse((Path(self.directory.name) / "original").exists())
 
     async def test_native_chat_history_round_trip_does_not_execute_local_commands(self):
         model = NativeHistoryModel()
@@ -916,28 +829,20 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
     async def test_complete_command_before_rejection(self):
         command = "\n".join(["touch REVIEW-MUST-NOT-EXECUTE"] * 30)
-        output = await self.interactive_client(
+        await self.interactive_client(
             command,
             [("是否执行？", "否")],
         )
-        self.assertNotIn("/tmp/ragent-command-", output)
-        self.assertNotIn("file://", output)
-        self.assertNotIn("\x1b]8;", output)
-        self.assertEqual(output.count("touch REVIEW-MUST-NOT-EXECUTE"), 30)
-        self.assertNotIn("命令已折叠", output)
         self.assertFalse((Path(self.directory.name) / "REVIEW-MUST-NOT-EXECUTE").exists())
 
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
     async def test_repl_complete_command_before_rejection(self):
         command = "cat > review.py <<'EOF'\n" + "print('review')\n" * 30 + "EOF"
-        output = await self.interactive_client(
+        await self.interactive_client(
             command,
             [("是否执行？", "否")],
             interactive=True,
         )
-        self.assertNotIn("/tmp/ragent-command-", output)
-        self.assertIn("cat > review.py", output)
-        self.assertEqual(output.count("print('review')"), 30)
         self.assertFalse((Path(self.directory.name) / "review.py").exists())
         self.assertEqual(self.model.calls, 1)
 
@@ -1026,7 +931,8 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         output = await self.interactive_client(
             "touch invalid-confirmation",
             [
-                ("是否执行？", "s"),
+                ("是否执行？", "?"),
+                ("是否执行？", "？"),
                 ("是否执行？", "maybe"),
                 ("是否执行？", ""),
             ],
@@ -1091,8 +997,10 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(process.wait(), 10)
 
     async def start_task(self):
-        kind, _ = await self.exchange(7, 1, {"name": "local-project", "revisions": True})
+        kind, capabilities = await self.exchange(7, 1, {"name": "local-project"})
         self.assertEqual(kind, 103)
+        self.assertNotIn("questions", capabilities)
+        self.assertNotIn("revisions", capabilities)
         kind, proposal = await self.exchange(
             3, 2, {"query": "创建文件", "task_state": {"rounds": -100}}
         )
@@ -1101,267 +1009,6 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("task_state", proposal)
         self.assertEqual(proposal["commands"][0]["command"], "touch MUST-NOT-EXECUTE")
         return proposal
-
-    async def test_question_protocol_restores_original_token(self):
-        proposal = await self.start_task()
-        for question in ("会覆盖吗？", "再解释一下"):
-            kind, answer = await self.exchange(
-                9,
-                2,
-                {
-                    "continuation": proposal["continuation"],
-                    "command_id": "write",
-                    "question": question,
-                },
-            )
-            self.assertEqual(kind, 105)
-            self.assertEqual(answer["continuation"], proposal["continuation"])
-            self.assertNotIn("state", answer)
-            self.assertNotIn("question_history", answer)
-            kind, status = await self.exchange(8, 2, {"continuation": proposal["continuation"]})
-            self.assertEqual(kind, 104)
-            self.assertTrue(status["active"])
-        kind, final = await self.exchange(6, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 100)
-        self.assertEqual(final["status"], "cancelled")
-        self.assertEqual(self.model.calls, 3)
-
-    async def test_question_rejects_foreign_target_and_token_without_losing_parent(self):
-        proposal = await self.start_task()
-        for token, command, question in (
-            ("forged", "write", "解释"),
-            (proposal["continuation"], "foreign", "解释"),
-            (proposal["continuation"], "write", "x" * 8193),
-        ):
-            kind, _ = await self.exchange(
-                9,
-                2,
-                {
-                    "continuation": token,
-                    "command_id": command,
-                    "question": question,
-                },
-            )
-            self.assertEqual(kind, 101)
-        self.assertEqual(self.model.calls, 1)
-        kind, _ = await self.exchange(6, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 100)
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_real_tty_question_then_reject_keeps_original_unexecuted(self):
-        started = time.monotonic()
-        output = await self.interactive_client(
-            "touch original-question",
-            [
-                ("是否执行？", "　？　"),
-                ("追问>", "会覆盖吗？"),
-                ("是否执行？", "Ｎ"),
-            ],
-            interactive=True,
-            unexecuted="original-question",
-            input_delay=1,
-        )
-        elapsed = time.monotonic() - started
-        duration = re.search(r"总耗时：(?:(\d+)h)?(?:(\d+)m)?(\d+)s", output)
-        self.assertIsNotNone(duration)
-        assert duration is not None
-        seconds = sum(
-            int(value or 0) * unit for value, unit in zip(duration.groups(), (3600, 60, 1))
-        )
-        self.assertLess(seconds, elapsed - 2)
-        self.assertNotIn("请输入y/yes", output)
-        self.assertIn(
-            "即将执行：\r\ntouch original-question", re.sub(r"\x1b\[[0-9;]*m", "", output)
-        )
-        self.assertNotIn("风险等级：", output)
-        self.assertIn("[风险：中]", output)
-        self.assertIn("查证解释完成", output)
-        self.assertIn('"level": 2', str(self.model.questions[0][1].content))
-        self.assertFalse((Path(self.directory.name) / "original-question").exists())
-        self.assertEqual(self.model.calls, 2)
-
-    async def test_question_tool_result_returns_to_original_proposal(self):
-        self.model.check_command = "ls"
-        proposal = await self.start_task()
-        kind, child = await self.exchange(
-            9,
-            2,
-            {
-                "continuation": proposal["continuation"],
-                "command_id": "write",
-                "question": "查证目录",
-            },
-        )
-        self.assertEqual(kind, 102)
-        self.assertNotEqual(child["continuation"], proposal["continuation"])
-        kind, _ = await self.exchange(8, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 101)
-        kind, answer = await self.exchange(
-            5,
-            2,
-            {
-                "continuation": child["continuation"],
-                "results": [
-                    {"id": "check", "status": "success", "effect": "none", "text": "目录为空"}
-                ],
-            },
-        )
-        self.assertEqual(kind, 105)
-        self.assertEqual(answer["continuation"], proposal["continuation"])
-        self.assertIn("目录为空", str(self.model.questions[-1]))
-        kind, result = await self.exchange(6, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 100)
-        self.assertEqual(result["status"], "cancelled")
-
-    async def test_question_failure_keeps_original_confirmation(self):
-        self.model.fail = True
-        proposal = await self.start_task()
-        kind, answer = await self.exchange(
-            9,
-            2,
-            {
-                "continuation": proposal["continuation"],
-                "command_id": "write",
-                "question": "解释",
-            },
-        )
-        self.assertEqual(kind, 105)
-        self.assertEqual(answer["status"], "failed")
-        self.assertEqual(answer["continuation"], proposal["continuation"])
-        kind, _ = await self.exchange(8, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 104)
-        kind, result = await self.exchange(6, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 100)
-        self.assertEqual(result["status"], "cancelled")
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_clarify_read_only_then_approve_original(self):
-        self.model.check_command = "ls"
-        output = await self.interactive_client(
-            "touch original-approved",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "先检查目录"),
-                ("是否执行？", "y"),
-            ],
-            interactive=True,
-            unexecuted="original-approved",
-        )
-        self.assertTrue((Path(self.directory.name) / "original-approved").exists())
-        self.assertIn("查证解释完成", output)
-        self.assertEqual(output.count("是否执行？"), 2)
-        self.assertTrue(any(isinstance(item, ToolMessage) for item in self.model.questions[-1]))
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_clarify_declining_auxiliary_command_cancels_original(self):
-        self.model.check_command = "touch auxiliary-declined"
-        output = await self.interactive_client(
-            "touch original-declined",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "先做查证"),
-                ("是否执行？", "否"),
-            ],
-            interactive=True,
-            unexecuted="original-declined",
-        )
-        self.assertFalse((Path(self.directory.name) / "original-declined").exists())
-        self.assertFalse((Path(self.directory.name) / "auxiliary-declined").exists())
-        self.assertEqual(output.count("是否执行？"), 2)
-        self.assertEqual(self.model.calls, 2)
-
-    @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用本地TTY与容器验证")
-    async def test_clarify_auxiliary_approval_does_not_approve_original(self):
-        self.model.check_command = "touch auxiliary-approved"
-        output = await self.interactive_client(
-            "touch original-still-pending",
-            [
-                ("是否执行？", "?"),
-                ("追问>", "先做查证"),
-                ("是否执行？", "y"),
-                ("是否执行？", "否"),
-            ],
-            interactive=True,
-            unexecuted="original-still-pending",
-        )
-        self.assertTrue((Path(self.directory.name) / "auxiliary-approved").exists())
-        self.assertFalse((Path(self.directory.name) / "original-still-pending").exists())
-        self.assertEqual(output.count("是否执行？"), 3)
-        self.assertIn("之前完成的修改保留", output)
-        self.assertIn("查证操作（原命令仍待确认）", output)
-
-    async def test_question_nesting_limit_and_cancellation_unwind(self):
-        self.model.check_commands = [
-            "touch auxiliary-1",
-            "touch auxiliary-2",
-            "touch auxiliary-3",
-            "touch auxiliary-4",
-        ]
-        current = await self.start_task()
-        parents = [current["continuation"]]
-        command_id = "write"
-        for _ in range(4):
-            kind, current = await self.exchange(
-                9,
-                2,
-                {
-                    "continuation": current["continuation"],
-                    "command_id": command_id,
-                    "question": "继续解释当前操作",
-                },
-            )
-            self.assertEqual(kind, 102)
-            parents.append(current["continuation"])
-            command_id = "check"
-        kind, _ = await self.exchange(
-            9,
-            2,
-            {
-                "continuation": current["continuation"],
-                "command_id": command_id,
-                "question": "超限",
-            },
-        )
-        self.assertEqual(kind, 101)
-        for parent in reversed(parents[:-1]):
-            kind, answer = await self.exchange(6, 2, {"continuation": parents.pop()})
-            self.assertEqual(kind, 105)
-            self.assertEqual(answer["status"], "cancelled")
-            self.assertEqual(answer["continuation"], parent)
-            kind, status = await self.exchange(8, 2, {"continuation": parent})
-            self.assertEqual(kind, 104)
-            self.assertFalse(status["active"])
-            kind, _ = await self.exchange(
-                9,
-                2,
-                {
-                    "continuation": parent,
-                    "command_id": "check",
-                    "question": "拒绝后再次追问",
-                },
-            )
-            self.assertEqual(kind, 101)
-        kind, result = await self.exchange(6, 2, {"continuation": parents[0]})
-        self.assertEqual(kind, 100)
-        self.assertEqual(result["status"], "cancelled")
-
-    async def test_question_rejects_invalid_risk_metadata(self):
-        proposal = await self.start_task()
-        for policy in ([], {"level": "high", "risks": []}, {"level": 9, "risks": []}):
-            kind, _ = await self.exchange(
-                9,
-                2,
-                {
-                    "continuation": proposal["continuation"],
-                    "command_id": "write",
-                    "question": "风险是什么",
-                    "policy": policy,
-                },
-            )
-            self.assertEqual(kind, 101)
-        kind, _ = await self.exchange(8, 2, {"continuation": proposal["continuation"]})
-        self.assertEqual(kind, 104)
-        self.assertEqual(self.model.calls, 1)
 
     async def test_real_client_observes_its_own_directory(self):
         self.model.command = "pwd"

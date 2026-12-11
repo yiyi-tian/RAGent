@@ -22,11 +22,6 @@ static void end_task(TaskBridge *bridge)
         json_object_put(bridge->state);
         bridge->state = NULL;
     }
-    for (unsigned index = 0; index < bridge->question_depth; ++index) {
-        json_object_put(bridge->parents[index].state);
-        memset(&bridge->parents[index], 0, sizeof(bridge->parents[index]));
-    }
-    bridge->question_depth = 0;
     if (bridge->retained) {
         --active_tasks;
         bridge->retained = false;
@@ -88,8 +83,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
 {
     bool initial = request->type == MESSAGE_CMD_REQUEST || request->type == MESSAGE_AGENT_REQUEST;
     bool continuing = request->type == MESSAGE_COMMAND_RESULT
-        || request->type == MESSAGE_TASK_CANCEL || request->type == MESSAGE_TASK_HEARTBEAT
-        || request->type == MESSAGE_COMMAND_QUESTION;
+        || request->type == MESSAGE_TASK_CANCEL || request->type == MESSAGE_TASK_HEARTBEAT;
     if (!initial && !continuing && request->type != MESSAGE_SESSION_OPEN) {
         return 0;
     }
@@ -99,11 +93,6 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
     }
     if (request->type == MESSAGE_SESSION_OPEN) {
         const char *name = text_field(body, "name");
-        json_object *revisions = json_object_object_get(body, "revisions");
-        if (revisions != NULL && !json_object_is_type(revisions, json_type_boolean)) {
-            json_object_put(body);
-            return reject(request->request_id, 400, "任务修改能力格式非法", reply);
-        }
         json_object *whitelist = json_object_object_get(body, "whitelist_management");
         if (whitelist != NULL && !json_object_is_type(whitelist, json_type_boolean)) {
             json_object_put(body);
@@ -116,11 +105,15 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
         if (bridge->workspace != NULL) {
             json_object_put(bridge->workspace);
         }
-        bridge->revisions = json_object_get_boolean(revisions);
         bridge->whitelist_management = json_object_get_boolean(whitelist);
         bridge->workspace = json_object_new_object();
         json_object_object_add(bridge->workspace, "name", json_object_new_string(name));
         json_object_object_add(bridge->workspace, "cwd", json_object_new_string("."));
+        json_object *resource = json_object_object_get(body, "resource_approvals");
+        if (json_object_is_type(resource, json_type_boolean) && json_object_get_boolean(resource)) {
+            json_object_object_add(bridge->workspace, "resource_approvals",
+                json_object_new_boolean(true));
+        }
         if (bridge->whitelist_management) {
             json_object_object_add(bridge->workspace, "whitelist_management",
                 json_object_new_boolean(true));
@@ -131,9 +124,6 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
         json_object_object_add(capabilities, "name", json_object_get(
             json_object_object_get(bridge->workspace, "name")));
         json_object_object_add(capabilities, "cwd", json_object_new_string("."));
-        json_object_object_add(capabilities, "questions", json_object_new_boolean(true));
-        json_object_object_add(capabilities, "revisions",
-            json_object_new_boolean(bridge->revisions));
         json_object_object_add(capabilities, "whitelist_management",
             json_object_new_boolean(bridge->whitelist_management));
         int status = set_body(reply, capabilities);
@@ -150,18 +140,12 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             return reject(
                 request->request_id, 409, "请先登记本地工作区，且同连接只能有一个命令任务", reply);
         }
-        Frame checked = { 0 };
-        status = handle_fixed_request(request, &checked);
-        if (status != 0 || checked.type == MESSAGE_ERROR) {
+        int checked = validate_request_body(body, request->request_id, reply);
+        if (checked != 0) {
             json_object_put(body);
             json_object_put(next);
-            if (status == 0) {
-                *reply = checked;
-                return 1;
-            }
-            return -1;
+            return checked;
         }
-        frame_destroy(&checked);
         json_object *intent = json_object_object_get(body, "intent");
         if (intent != NULL) {
             const char *value = text_field(body, "intent");
@@ -195,7 +179,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             request->type != MESSAGE_TASK_HEARTBEAT) {
             json_object_put(body);
             json_object_put(next);
-            return reject(request->request_id, 409, "任务已取消，不能继续追问或提交执行结果", reply);
+            return reject(request->request_id, 409, "任务已取消，不能提交执行结果", reply);
         }
         if (request->type == MESSAGE_TASK_CANCEL) {
             bridge->cancelled = true;
@@ -210,64 +194,6 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             json_object_put(next);
             return status == 0 ? 1 : -1;
         }
-        if (request->type == MESSAGE_COMMAND_QUESTION) {
-            const char *question = text_field(body, "question");
-            const char *command_id = text_field(body, "command_id");
-            json_object *pending = json_object_object_get(bridge->state, "pending");
-            bool found = false;
-            size_t target_index = 0;
-            for (size_t index = 0; index < json_object_array_length(pending); ++index) {
-                const char *id = text_field(json_object_array_get_idx(pending, index), "id");
-                if (command_id != NULL && id != NULL && strcmp(command_id, id) == 0) {
-                    found = true;
-                    target_index = index;
-                    break;
-                }
-            }
-            if (question == NULL || strlen(question) > 8192 ||
-                text_is_blank(question, strlen(question)) || !found ||
-                bridge->question_depth >= 4) {
-                json_object_put(body);
-                json_object_put(next);
-                return reject(request->request_id, 400, "追问内容、目标或嵌套层数非法", reply);
-            }
-            json_object *completed = json_object_object_get(body, "completed");
-            if (completed != NULL) {
-                bool valid = json_object_is_type(completed, json_type_array) &&
-                    json_object_array_length(completed) == target_index;
-                for (size_t index = 0; valid && index < target_index; ++index) {
-                    const char *id = text_field(json_object_array_get_idx(completed, index), "id");
-                    const char *expected = text_field(
-                        json_object_array_get_idx(pending, index), "id");
-                    valid = id != NULL && expected != NULL && strcmp(id, expected) == 0;
-                }
-                if (!valid) {
-                    json_object_put(body);
-                    json_object_put(next);
-                    return reject(request->request_id, 400, "已完成结果不是当前提案前缀", reply);
-                }
-                json_object_object_add(next, "completed", json_object_get(completed));
-            }
-            json_object *policy = json_object_object_get(body, "policy");
-            if (policy != NULL) {
-                bool object = json_object_is_type(policy, json_type_object);
-                json_object *level = object ? json_object_object_get(policy, "level") : NULL;
-                json_object *risks = object ? json_object_object_get(policy, "risks") : NULL;
-                if (!json_object_is_type(policy, json_type_object) ||
-                    !json_object_is_type(level, json_type_int) ||
-                    json_object_get_int(level) < 1 || json_object_get_int(level) > 3 ||
-                    !json_object_is_type(risks, json_type_array)) {
-                    json_object_put(body);
-                    json_object_put(next);
-                    return reject(request->request_id, 400, "追问风险说明格式非法", reply);
-                }
-                json_object_object_add(next, "policy", json_object_get(policy));
-            }
-            json_object_object_add(next, "allow_revision",
-                json_object_new_boolean(bridge->revisions));
-            json_object_object_add(next, "question", json_object_new_string(question));
-            json_object_object_add(next, "command_id", json_object_new_string(command_id));
-        }
         json_object_object_add(
             next, "query", json_object_get(json_object_object_get(bridge->state, "query")));
         json_object_object_add(next, "task_state", json_object_get(bridge->state));
@@ -277,7 +203,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             if (completed != NULL) {
                 json_object_object_add(next, "results", json_object_get(completed));
             }
-        } else if (request->type != MESSAGE_COMMAND_QUESTION) {
+        } else {
             json_object *results = json_object_object_get(body, "results");
             if (!json_object_is_type(results, json_type_array)
                 || json_object_array_length(results) > 4) {
@@ -287,13 +213,7 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
             }
             json_object_object_add(next, "results", json_object_get(results));
         }
-        if (request->type == MESSAGE_COMMAND_QUESTION) {
-            QuestionParent *parent = &bridge->parents[bridge->question_depth++];
-            parent->state = bridge->state;
-            strcpy(parent->continuation, bridge->continuation);
-            bridge->state = NULL;
-        }
-        if (bridge->question_depth != 0 || request->type != MESSAGE_COMMAND_RESULT) {
+        if (request->type != MESSAGE_COMMAND_RESULT) {
             request->stream = false;
         }
         request->type = bridge->mode;
@@ -321,91 +241,6 @@ int task_bridge_input(TaskBridge *bridge, Frame *request, Frame *reply)
     return 2;
 }
 
-/* 追问结束只恢复原提案，不产生原命令的授权或工具结果。 */
-static int restore_question(TaskBridge *bridge, Frame *response)
-{
-    json_object *body = json_parse_object(response->body, response->body_length);
-    if (body == NULL) {
-        end_task(bridge);
-        return -1;
-    }
-    if (response->type == MESSAGE_ERROR) {
-        const char *message = text_field(body, "message");
-        json_object *failure = json_object_new_object();
-        json_object_object_add(failure, "text", json_object_new_string(
-            message == NULL ? "追问失败，命令尚未执行。" : message));
-        json_object_object_add(failure, "status", json_object_new_string("failed"));
-        json_object_object_add(failure, "sources", json_object_new_array());
-        json_object_object_add(failure, "actions", json_object_new_array());
-        json_object *telemetry = json_object_object_get(body, "telemetry");
-        if (telemetry != NULL) {
-            json_object_object_add(failure, "telemetry", json_object_get(telemetry));
-        }
-        json_object_put(body);
-        body = failure;
-    }
-    const char *state_status = text_field(body, "status");
-    if (state_status != NULL && strcmp(state_status, "completed") != 0 &&
-        strcmp(state_status, "failed") != 0) {
-        bridge->cancelled = true;
-    }
-    if (bridge->state != NULL) {
-        json_object_put(bridge->state);
-    }
-    QuestionParent *parent = &bridge->parents[--bridge->question_depth];
-    bridge->state = parent->state;
-    strcpy(bridge->continuation, parent->continuation);
-    memset(parent, 0, sizeof(*parent));
-    json_object *history = json_object_object_get(body, "question_history");
-    if (json_object_is_type(history, json_type_array)) {
-        json_object_object_add(bridge->state, "question_history", json_object_get(history));
-    }
-    const char *flags[] = {"writes_completed", "possible_changes"};
-    for (size_t index = 0; index < 2; ++index) {
-        json_object *value = json_object_object_get(body, flags[index]);
-        if (json_object_get_boolean(value)) {
-            json_object_object_add(bridge->state, flags[index], json_object_new_boolean(true));
-        }
-        json_object_object_del(body, flags[index]);
-    }
-    const char *collections[] = {"actions", "sources", "observations"};
-    for (size_t index = 0; index < 3; ++index) {
-        json_object *values = json_object_object_get(body, collections[index]);
-        json_object *target = json_object_object_get(bridge->state, collections[index]);
-        if (json_object_is_type(values, json_type_array)) {
-            for (size_t item = 0; item < json_object_array_length(values); ++item) {
-                json_object_array_add(target,
-                    json_object_get(json_object_array_get_idx(values, item)));
-            }
-        }
-    }
-    json_object_object_del(body, "question_history");
-    json_object_object_del(body, "observations");
-    size_t retained_bytes = strlen(json_object_to_json_string_ext(
-        bridge->state, JSON_C_TO_STRING_PLAIN));
-    for (unsigned index = 0; index < bridge->question_depth; ++index) {
-        retained_bytes += strlen(json_object_to_json_string_ext(
-            bridge->parents[index].state, JSON_C_TO_STRING_PLAIN));
-    }
-    if (retained_bytes > 512 * 1024) {
-        json_object_put(body);
-        end_task(bridge);
-        uint64_t id = response->request_id;
-        frame_destroy(response);
-        return frame_make_error(id, "INTERNAL_ERROR", "追问上下文超过任务容量，未执行", response);
-    }
-    json_object_object_add(body, "continuation", json_object_new_string(bridge->continuation));
-    response->type = MESSAGE_QUESTION_RESPONSE;
-    bridge->waiting = true;
-    bridge->touched = time(NULL);
-    int status = set_body(response, body);
-    json_object_put(body);
-    if (status != 0) {
-        end_task(bridge);
-    }
-    return status;
-}
-
 int task_bridge_output(TaskBridge *bridge, Frame *response)
 {
     if (bridge->request_id == 0 || response->request_id != bridge->request_id) {
@@ -419,34 +254,8 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
         return frame_make_error(id, "UPSTREAM_TIMEOUT", "任务累计计算时限已到", response);
     }
     bridge->remaining_ms -= (unsigned)elapsed;
-    json_object *replacement = json_parse_object(response->body, response->body_length);
-    bool replacing = replacement != NULL && json_object_get_boolean(
-        json_object_object_get(replacement, "replaces_pending"));
-    if (replacement != NULL) {
-        json_object_put(replacement);
-    }
-    if (replacing) {
-        if (bridge->question_depth == 0 || bridge->cancelled || !bridge->revisions) {
-            end_task(bridge);
-            return -1;
-        }
-        /* 撤销全部父提案；新命令只能使用随后生成的新令牌。 */
-        for (unsigned index = 0; index < bridge->question_depth; ++index) {
-            json_object_put(bridge->parents[index].state);
-            memset(&bridge->parents[index], 0, sizeof(bridge->parents[index]));
-        }
-        bridge->question_depth = 0;
-        if (bridge->state != NULL) {
-            json_object_put(bridge->state);
-            bridge->state = NULL;
-        }
-        bridge->continuation[0] = '\0';
-    }
     bool management = response->type == MESSAGE_WHITELIST_PROPOSAL;
     if (response->type != MESSAGE_COMMAND_PROPOSAL && !management) {
-        if (bridge->question_depth > 0) {
-            return restore_question(bridge, response);
-        }
         end_task(bridge);
         return 0;
     }
@@ -454,7 +263,6 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
     json_object *state = body == NULL ? NULL : json_object_object_get(body, "state");
     json_object *commands = body == NULL ? NULL : json_object_object_get(body, "commands");
     bool valid = json_object_is_type(state, json_type_object)
-        && strlen(json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN)) <= 512 * 1024
         && json_object_is_type(commands, json_type_array) && json_object_array_length(commands) > 0
         && json_object_array_length(commands) <= 4;
     for (size_t index = 0; valid && index < json_object_array_length(commands); ++index) {
@@ -462,6 +270,18 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
         const char *id = text_field(entry, "id");
         const char *command = text_field(entry, "command");
         const char *cwd = text_field(entry, "cwd");
+        json_object *network = NULL;
+        json_object *directory = NULL;
+        bool asks_network = json_object_object_get_ex(entry, "network", &network);
+        bool asks_directory = json_object_object_get_ex(entry, "read_only_dir", &directory);
+        if ((asks_network && !json_object_is_type(network, json_type_boolean)) ||
+            (asks_directory && (text_field(entry, "read_only_dir") == NULL ||
+                json_object_get_string_len(directory) >= 4096)) ||
+            ((asks_network || asks_directory) && !json_object_get_boolean(
+                json_object_object_get(bridge->workspace, "resource_approvals")))) {
+            valid = false;
+            break;
+        }
         valid = id != NULL && *id != '\0' && strlen(id) <= 128 && command != NULL
             && *command != '\0' && strlen(command) <= 16384 && cwd != NULL && strlen(cwd) <= 512;
     }
@@ -479,7 +299,7 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
         }
         const char *pending_id = text_field(call, "id");
         const char *tool = text_field(call, "tool");
-        valid = bridge->whitelist_management && bridge->question_depth == 0
+        valid = bridge->whitelist_management
             && commands == NULL && tool != NULL && strcmp(tool, "manage_whitelist") == 0
             && json_object_is_type(state, json_type_object)
             && json_object_is_type(proposal, json_type_object)
@@ -491,10 +311,6 @@ int task_bridge_output(TaskBridge *bridge, Frame *response)
     }
     size_t retained_bytes = valid ? strlen(
         json_object_to_json_string_ext(state, JSON_C_TO_STRING_PLAIN)) : 0;
-    for (unsigned index = 0; index < bridge->question_depth; ++index) {
-        retained_bytes += strlen(json_object_to_json_string_ext(
-            bridge->parents[index].state, JSON_C_TO_STRING_PLAIN));
-    }
     valid = valid && retained_bytes <= 512 * 1024;
     unsigned char random[16];
     if (!valid || getrandom(random, sizeof(random), 0) != sizeof(random)) {

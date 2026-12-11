@@ -225,19 +225,15 @@ int agent_http_prepare(const Frame *request, unsigned remaining_ms,
     if (clock_gettime(CLOCK_MONOTONIC, &started) != 0) {
         return frame_make_error(request->request_id, "INTERNAL_ERROR", "无法读取请求时钟", response);
     }
-    /* 复用现有请求校验，避免把非法请求发送给上游。 */
-    Frame checked = {0};
-    if (handle_fixed_request(request, &checked) != 0) {
-        return -1;
-    }
-    if (checked.type == MESSAGE_ERROR) {
-        *response = checked;
-        return 0;
-    }
-    frame_destroy(&checked);
     json_object *body = json_parse_object(request->body, request->body_length);
-    if (!body) {
-        return -1;
+    if (body == NULL) {
+        return frame_make_error(request->request_id, "INVALID_REQUEST",
+                                "消息体必须是合法UTF-8 JSON对象", response);
+    }
+    int checked = validate_request_body(body, request->request_id, response);
+    if (checked != 0) {
+        json_object_put(body);
+        return checked < 0 ? -1 : 0;
     }
     const char *modes[] = {"", "chat", "rag", "cmd", "agent"};
     char id[32];

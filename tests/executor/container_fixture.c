@@ -33,7 +33,8 @@ static bool update_progress(void *context)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    bool allow_network = argc == 4 && strcmp(argv[3], "--network") == 0;
+    if ((argc != 3 && !allow_network) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         return 2;
     }
     int root = open(argv[1], O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -54,7 +55,7 @@ int main(int argc, char **argv)
     }
     Progress progress = {0};
     int status = container_command(
-        argv[2], root, ".", argv[3], NULL, 0, update_progress, &progress, &cancelled, outcome);
+        argv[2], root, ".", NULL, allow_network, -1, 0, update_progress, &progress, &cancelled, outcome);
     json_object *result = json_object_new_object();
     json_object_object_add(result, "updates", json_object_new_int64(progress.updates));
     json_object_object_add(result, "cancelled_updates",

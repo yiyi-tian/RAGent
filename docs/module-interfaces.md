@@ -146,41 +146,35 @@ Python返回 `kind=command_proposal`、commands和私有state。C网络线程保
 再调用只读观察器或容器管理器。观察器接收fd3，按命令区分目录列举与操作数正文授权，
 避免元数据命令全量扫描工作区；容器挂载后核对工作区设备号与inode。
 命令结果包含status、effect、exit_code及cleanup_failed；execution标识执行生命周期，effect标识变更确定性；正常非零退出可交回模型分析，
-中断或清理失败停止自动续行，不得声称回滚。`run_command(command, cwd=".")`只提出命令，不接收批准或凭证。
-`container_command` 接收固定的执行截止时间。普通容器使用桥接网络，精确放行使用无网络容器。
+中断或清理失败停止自动续行，不得声称回滚。`run_command` 可提出命令及网络或只读目录申请，批准只来自本地客户端。
+`container_command` 接收固定的执行截止时间。普通容器默认断网，单条命令获本地网络授权后使用 slirp4netns。精确放行使用无网络容器。
 `local_command`通过借用结果的回调交付原始输出；客户端按记录复制输出，每条最多64 KiB，会话内保留，
 不在执行函数内直接打印。`/details`仅访问本地缓存。
-命令执行前展示原文与风险。`/permissions` 只切换普通容器命令的会话确认方式。
+命令执行前展示原文与风险。`/permissions` 切换通过策略校验的命令及其资源申请的会话确认方式。
 精确放行以解析后的参数直接执行。其他容器调用使用原始命令字符串。
 最终回答使用同一任务的模型续行，不新增判断或润色调用。
 HTTP消息与续行流程见[协议](protocol.md)。
 
 
-确认前追问通过`LocalQuestion`回调交回会话层；执行器不连接模型或网络服务。
-会话层用同一连接与任务ID发送COMMAND_QUESTION，独立保存当前本地命令。
-C任务桥保存父状态并持有新的查证状态，等待时不占业务工作线程；结束后恢复父令牌，
-Python只在独立上下文解释与查证，不向未完成的主工具调用历史中插入伪造结果。
-
 客户端保留最多8组会话摘要，通过history可选字段传给在线Agent；C协议层和Python入口均校验角色及字节上限。
-确认期间revise_task只产生替换控制结果，C桥撤销旧令牌，客户端退出旧确认栈后再处理新提案。
 
 native_web模块保留DeepSeek原生联网记录与引用；模型适配器在请求中声明服务端工具，
 将server_tool_calls、reasoning_content和annotations保留到AIMessage.additional_kwargs。
 函数工具与原生工具分开处理，服务端联网记录不伪装成客户端ToolMessage。
-limits模块统一读取RAGENT_MAX_MODEL_CALLS，新任务保存上限，续行和修改任务沿用快照，最后一次不提供工具。
+limits模块统一读取RAGENT_MAX_MODEL_CALLS，新任务保存上限，续行沿用快照，最后一次不提供工具。
 
 ## 会话状态与模型用量
 
-客户端status模块持有本地Session ID和累计统计，会话模块逐个消费提案、终态及追问响应，
-避免替换提案在延迟交付时重复计数。Ctrl+C重连保留Session ID与已知用量，但标记可能缺失的统计。
+客户端status模块持有本地Session ID和累计统计，会话模块逐个消费提案及终态，
+分别累计各次模型调用。Ctrl+C重连保留Session ID与已知用量，但标记可能缺失的统计。
 /status使用GET /health连接检查，输出当前权限和工作目录，不额外调用模型。
 
 Python `/health`通过`model_info`提供模型名和配置容量，不调用云服务。
 C服务启动时读取并缓存，会话就绪响应（`kind=session_ready`）和
 `GET /health`响应（`kind=health`）附带配置，客户端据此初始化状态。
-Python telemetry模块以ContextVar隔离每次HTTP处理，TrackedModel包裹所有模式和追问的模型调用。
+Python telemetry模块以ContextVar隔离每次HTTP处理，TrackedModel包裹所有模式的模型调用。
 使用AIMessage.usage_metadata的真实计数，缺失或失败明确标记；不按字符数估算Token。
-响应以可选telemetry传回C服务，C服务透传；追问错误转换时保留该字段。
+响应以可选telemetry传回C服务，C服务透传。
 DeepSeekModel读取RAGENT_CONTEXT_WINDOW_TOKENS（0为未知），仅用于显示窗口占用，不施加输入限制。
 
 ## 模式能力与时间上下文
@@ -193,7 +187,7 @@ history模块将普通回答保留为AIMessage，将有界的执行与追问摘�
 不将内部execution/answer包装当成历史回答示例；用户明确要求JSON时仍按要求输出JSON。
 
 DeepSeekModel在实际发出每次模型请求时追加服务端当前时间、星期和UTC偏移，
-包括工具续行和确认追问；时间不写入跨请求历史，不额外调用模型或联网工具。
+包括工具续行；时间不写入跨请求历史，不额外调用模型或联网工具。
 默认按服务端时区解释今天和现在；用户指定其他时区时换算，不假定服务端与客户端时区相同。
 
 普通历史回答可带web_context（至多32 KiB），保留原生联网签名和必要的原始回答。
@@ -215,10 +209,10 @@ RAG只保留普通对话摘要，不恢复历史网页内容或原生联网记�
 
 C 层从用户的 `rules.yaml` 加载规则，对完整命令分析风险。
 策略结果包括 `level`、`environment`、`host_readonly_allowed`、`risks`、`programs` 和
-`denial_reason`。`force_confirmation` 表示须逐次确认，`direct_argv` 表示可直接在无网络容器
+`denial_reason`。`force_confirmation` 表示在逐项确认模式下须每次询问，`direct_argv` 表示可直接在无网络容器
 中执行的静态调用。客户端在执行前复核配置版本，观察器在进入 Landlock 前加载并使用本地快照。
 
 Python 根据协商能力提供 `manage_whitelist`。直接指令和自然语言提案均由客户端核对并从 TTY
 确认，随后在配置锁内比较快照并原子发布。结果回填原始 ToolMessage。
-配置格式见[命令策略](command-policy.md#宿主机观察白名单)，
+配置格式见[命令策略](command-policy.md#四类命令规则)，
 协商及结果格式见[协议](protocol.md#白名单管理控制)。

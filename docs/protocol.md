@@ -15,7 +15,6 @@ Python Agent内部HTTP接口见[模块接口](module-interfaces.md)。
 | POST /v1/cmd | CMD_REQUEST | 命令任务 |
 | POST /v1/agent | AGENT_REQUEST | 默认综合模式 |
 | POST /v1/tasks/{id}/results | COMMAND_RESULT | 执行结果与任务续行 |
-| POST /v1/tasks/{id}/question | COMMAND_QUESTION | 确认前追问、查证与修改方案 |
 | POST /v1/tasks/{id}/heartbeat | TASK_HEARTBEAT / TASK_STATUS | 校验任务与续期 |
 | POST /v1/tasks/{id}/cancel | TASK_CANCEL | 取消整个任务 |
 
@@ -30,7 +29,7 @@ curl -H 'Content-Type: application/json' \
 ```
 
 所有响应为JSON对象，保留业务字段，并包含字符串`request_id`与`kind`。
-kind取值为response、error、command_proposal、whitelist_proposal、question_response、session_ready、task_status、health。
+kind取值为response、error、command_proposal、whitelist_proposal、session_ready、task_status、health。
 命令提案与正常业务结果使用HTTP 200，具体执行是否成功由结果字段表达。
 错误在报文ID尚不可识别时使用request_id字符串"0"。
 
@@ -45,7 +44,7 @@ kind取值为response、error、command_proposal、whitelist_proposal、question
 RAGent 客户端接收单条 JSON 响应，在交互终端逐段显示已收到的完整正文。
 其他调用方可在四种模式请求及工具结果续行中发送
 `Accept: application/x-ndjson` 协商流式响应。固定响应和未启用流式的模型返回单条 JSON。
-需要确认的命令提案、确认前追问和含知识库证据的回答继续使用单条 JSON。
+需要确认的命令提案和含知识库证据的回答继续使用单条 JSON。
 
 开始生成正文后，C 服务返回 HTTP 200、`Content-Type: application/x-ndjson`
 和 `Transfer-Encoding: chunked`。每个分块包含一条以换行结尾的 JSON 记录。
@@ -99,7 +98,7 @@ CHAT_REQUEST、RAG_REQUEST、CMD_REQUEST、AGENT_REQUEST共用：
 query必须是非空白字符串；判空白至少覆盖空格、制表符、回车和换行。判空不代表修改原始query。可带`history`会话摘要，不传用户身份或模型参数。
 `history`最多16项，按user、assistant交替成对排列；每项为role、content，content至多2048 UTF-8字节，
 不得含NUL。只接受这两种角色，不接受系统消息、工具调用或授权令牌；历史只供理解上下文。
-user项可带followups数组（最近4项，每项至多512字节）；assistant项可带execution数组（至多4项）。
+为兼容旧客户端历史，user项仍可带followups数组（最近4项，每项至多512字节）；assistant项可带execution数组（至多4项）。
 execution每项包含command（至多256字节）、status（success/failed/cancelled）、
 effect（none/committed/unknown）、execution（completed/interrupted/not_started），
 以及可选exit_code（null或-1至255的整数）。这些摘要只来自客户端本地记录，不从模型回答提取。
@@ -156,7 +155,7 @@ Markdown 没有章节时显示行号。文档查询最多返回 5 条证据，sc
 
 ### 可选模型统计
 
-Python业务响应、命令提案及追问响应可携带`telemetry`；不携带私有模型消息或密钥：
+Python业务响应、命令提案可携带`telemetry`；不携带私有模型消息或密钥：
 
 ```json
 {"telemetry":{"model":"模型名称","context_window_tokens":0,"calls":1,
@@ -165,7 +164,7 @@ Python业务响应、命令提案及追问响应可携带`telemetry`；不携带
 
 各Token计数与calls为非负整数；context_window_tokens为0表示未配置窗口。
 统计只覆盖当前一次HTTP处理，不是整个任务的重复累计快照。客户端对每个响应只累加一次，
-包含工具循环、追问和重新规划；取消响应中calls=0不重复计算之前的调用。
+包含工具循环；取消响应中calls=0不重复计算之前的调用。
 complete=false表示至少一次调用未报告有效用量，已知计数仍保留，不能视为完整账单。
 last_input_tokens为最近一次模型调用的实际输入Token；未知时为null，零调用响应不覆盖上一值。
 失败或断连可能无法回传用量，客户端须显示不完整；缺少该可选字段的旧服务仍可正常对话。
@@ -218,7 +217,7 @@ code用于程序判断，message用于展示，不应解析message文字；messa
 
 ## 命令提案与续行
 
-客户端先发送SESSION_OPEN：`{"name":"my-project","revisions":true}`，服务端返回SESSION_READY。
+客户端先发送SESSION_OPEN：`{"name":"my-project"}`，服务端返回SESSION_READY。
 名称仅用于显示，不是远程可选择的宿主机路径。CMD/AGENT初始请求仍为query对象。
 COMMAND_PROPOSAL与初始请求使用相同request_id，例如：
 
@@ -230,11 +229,12 @@ commands为1至4项；id非空且至多128字节，command非空且至多16384�
 工作区相对目录。每轮id不重复。服务端不发送私有模型历史、凭证或信任客户端提交的task_state。
 客户端独立验证整个提案，重新分级，必要时从本地TTY确认；执行结果按令牌仅提交一次。
 
-命令提案只包含id、command、cwd；网络和凭证不设提案字段或授权消息。
-普通容器命令默认联网并要求本地确认。符合本地规则的只读观察及精确放行免确认，
-精确放行使用无网络容器。危险规则强制确认，禁止规则直接拦截。
-`/permissions` 只切换本会话普通容器命令的确认方式，该设置不通过协议传输。
-客户端和Python服务须同步更新，使工具定义与本地执行策略一致。
+命令提案可含可选布尔值 `network`（默认 false）与字符串 `read_only_dir`（默认空）。
+两者只表达资源申请。客户端在本地校验。逐项确认模式下单独询问，缺少本地TTY时取消；自动模式下通过校验即执行。
+宿主机观察及精确放行均不获得容器网络权限。客户端以 `resource_approvals: true`
+登记能力；服务端仅向已声明能力的客户端交付带资源申请的命令。
+旧客户端沿用其原有容器网络行为，部署默认断网策略需更新客户端。
+`task` 只授权本任务后续普通断网容器执行，该授权不通过协议传输。
 
 完成后COMMAND_RESULT携带同一continuation及按提案顺序的results；每项含id、status
 （success/failed/cancelled）、text（最多64 KiB）、effect（none/committed/unknown）。
@@ -250,46 +250,8 @@ TASK_HEARTBEAT带continuation，服务端返回TASK_STATUS；令牌仍有效且�
 确认等待15分钟过期后释放任务，下一次心跳或续行返回410及UPSTREAM_TIMEOUT，客户端不得继续执行。
 断连释放私有状态并取消本机执行；已经完成的写入保留，不跨连接续行。
 
-
-### 确认前追问
-
-SESSION_READY提供可选`questions: true`能力字段；未声明时客户端不显示追问入口。
-客户端在SESSION_OPEN以`revisions: true`声明可处理提案替换，服务端回显；未声明时不提供修改任务工具。
-
-COMMAND_QUESTION使用当前任务ID，示例：
-
-```json
-{"continuation":"当前令牌","command_id":"call-1","question":"这个命令会覆盖文件吗？"}
-```
-
-question非空，最多8192字节；command_id必须属于当前pending提案。可带`policy`对象，
-其中level为1至3的整数、risks为数组，仅供模型解释风险，不构成授权。
-服务端保存原提案和令牌，追问使用独立模型上下文，可检索用户文档及提出查证命令。
-查证仍返回COMMAND_PROPOSAL，并使用新的续行令牌；原令牌在查证期间不能提交结果。
-查证命令复用客户端策略：只读观察直接执行，其余按会话权限确认；辅助操作完成不批准原命令。
-同一提案中若已有前序命令执行，COMMAND_QUESTION可带`completed`结果前缀，必须与目标前的命令ID顺序一致，
-使模型获知已有实际变更；该前缀不授权当前或后续命令。
-执行观测摘要在私有状态内跨追问与重新规划保留，命令和输出各最多1024字节并标明截断，不发给客户端作为授权。
-
-追问结束返回QUESTION_RESPONSE，包含text、sources、actions、status及恢复后的原continuation；
-私有状态和追问历史不发给客户端。普通上游错误返回status=failed，可继续原确认；
-累计计算预算耗尽、上下文超限或断连则结束任务，不执行原命令。
-拒绝任一查证命令会标记整任务取消，父任务只允许继续取消，不再接受执行结果或新的追问。
-客户端逐层取消至主任务结束，已经完成的辅助修改保留并进入操作摘要。
-
-主任务与每次追问使用任务建立时的RAGENT_MAX_MODEL_CALLS上限（默认8，1至16），
-最后一次只允许生成总结，不再执行新工具；共享原任务120秒服务端累计计算与排队预算。
-最多4层追问，所有保留状态合计仍不得超过512 KiB；追问历史只保留最近8组问答。
-客户端每个任务至多接收16条命令；本地执行记录跨任务保留至会话结束。
-原确认的本地等待时限不因追问重置。
-
-### 确认期间修改任务
-
-用户明确修改目标或方案时，Python使用独立的revise_task控制调用重新规划；不得与执行工具并行调用。
-C桥清除原提案及所有父追问状态，使旧continuation失效；保留已有操作事实与剩余计算预算。
-新COMMAND_PROPOSAL带`replaces_pending: true`和新令牌，客户端先退出旧确认栈再展示并确认新命令。
-若修改后无需操作，则返回带同一标志的RESPONSE。原提案不能恢复，已完成的写入不回滚。
-该扩展需客户端、C服务和Python Agent同步更新；未协商revisions的客户端保留取消后重新提问的行为。
+确认时输入 y 执行、N 或回车取消。旧客户端应依据 SESSION_READY 的能力字段隐藏追问入口；
+旧的 POST /v1/tasks/{id}/question 路由已移除，请求返回 404。
 
 ## 白名单管理控制
 
@@ -314,7 +276,7 @@ CHAT/RAG不因此获得本地操作权限，用户仍可使用显式的本地`/r
 每个数组最多 11 项，仅用于内置观察程序。
 `rule_add` 和 `rule_remove` 使用 `group` 和 `entry`，前者为 YAML 分类名称，后者为
 程序名或完整参数数组。有效规则和安全范围由客户端校验，授权来自本地确认。
-管理须单独提出，不与Shell或其他工具混在同一轮。管理确认不提供追问入口，拒绝结束整个任务。
+管理须单独提出，不与Shell或其他工具混在同一轮。拒绝结束整个任务。
 
 通过原任务的results接口回传单项结果，id与提案一致，scope固定为client_configuration，
 包含status、effect和text；status为success/failed/cancelled，effect为none/committed/unknown。

@@ -13,14 +13,13 @@ ROUTES = {
     7: "/v1/session",
     200: "/health",
 }
-TASK_ROUTES = {5: "results", 6: "cancel", 8: "heartbeat", 9: "question"}
+TASK_ROUTES = {5: "results", 6: "cancel", 8: "heartbeat"}
 KINDS = {
     100: "response",
     101: "error",
     102: "command_proposal",
     103: "session_ready",
     104: "task_status",
-    105: "question_response",
     106: "whitelist_proposal",
     201: "health",
 }

@@ -20,6 +20,45 @@ from ragent.model import DeepSeekChat, DeepSeekModel
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrency_and_metrics(self):
+        active = 0
+        maximum = 0
+        events = []
+
+        class Client:
+            async def ainvoke(self, messages):
+                nonlocal active, maximum
+                active += 1
+                maximum = max(maximum, active)
+                await asyncio.sleep(0.01)
+                active -= 1
+                return AIMessage(content="完成")
+
+        with patch.dict(
+            os.environ,
+            {
+                "RAGENT_API_KEY": "test",
+                "RAGENT_MODEL": "test",
+                "RAGENT_BASE_URL": "https://example.com",
+            },
+        ):
+            model = DeepSeekModel(2, observe=lambda *event: events.append(event))
+        await model.close()
+        self.enterContext(patch.object(model, "client", Client()))
+        await asyncio.gather(*(model.ainvoke([HumanMessage(content="测试")], []) for _ in range(6)))
+        self.assertEqual(maximum, 2)
+        self.assertEqual(sum(event[0] == "model" for event in events), 6)
+        with patch.dict(
+            os.environ,
+            {
+                "RAGENT_API_KEY": "test",
+                "RAGENT_MODEL": "test",
+                "RAGENT_BASE_URL": "https://example.com",
+            },
+        ):
+            with self.assertRaises(ValueError):
+                DeepSeekModel(0)
+
     async def test_bound_tools_are_reused_without_reusing_request_messages(self):
         with patch.dict(
             os.environ,

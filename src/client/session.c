@@ -19,18 +19,15 @@ struct Client {
     ClientStatus status;
     bool local_policy;
     bool require_confirmation;
+    bool task_grant;
     bool cleanup_failed;
     bool approval_required;
-    bool questions_supported;
     bool whitelist_supported;
-    CommandDetail *question_parents[4];
-    unsigned question_depth;
     char consumed[16][33];
     unsigned consumed_count;
     int workspace;
     char workspace_name[4096];
     char observer[4096];
-    char sandbox_socket[512];
     CommandDetail **details;
     size_t detail_count;
     size_t detail_capacity;
@@ -38,9 +35,6 @@ struct Client {
     uint64_t task_number;
     const char *current_query;
     json_object *history;
-    json_object *task_updates;
-    Frame replacement;
-    bool replacing;
     bool task_remembered;
 };
 
@@ -66,7 +60,6 @@ static void clear_details(Client *client)
     client->detail_capacity = 0;
 }
 
-/* 各记录独立分配，列表扩容不移动追问栈中借用的父命令。 */
 static CommandDetail *append_detail(Client *client, const char *command, const char *cwd)
 {
     if (client->detail_count == client->detail_capacity) {
@@ -127,34 +120,10 @@ static int client_init(Client *client, const ClientOptions *options, ClientUI *u
             errno = EPERM;
             return -1;
         }
-        const char *forbidden[] = {
-            "/",
-            "/home",
-            "/tmp",
-            "/var",
-            "/proc",
-            "/sys",
-            "/dev",
-            "/run",
-            "/etc",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/boot",
-            NULL,
-        };
-        for (size_t index = 0; forbidden[index] != NULL; ++index) {
-            size_t prefix = strlen(forbidden[index]);
-            bool subtree = index >= 4;
-            if (strcmp(client->workspace_name, forbidden[index]) == 0 ||
-                (subtree && strncmp(client->workspace_name, forbidden[index], prefix) == 0 &&
-                 client->workspace_name[prefix] == '/')) {
-                fputs("不能将系统控制目录作为命令工作区，请进入项目目录后启动。\n", stderr);
-                errno = EPERM;
-                return -1;
-            }
+        if (policy_workspace_reserved(client->workspace_name)) {
+            fputs("不能将系统控制目录作为命令工作区，请进入项目目录后启动。\n", stderr);
+            errno = EPERM;
+            return -1;
         }
         client->observer[length] = '\0';
         char *slash = strrchr(client->observer, '/');
@@ -162,8 +131,6 @@ static int client_init(Client *client, const ClientOptions *options, ClientUI *u
             return -1;
         }
         strcpy(slash + 1, "ragent-observe");
-        snprintf(client->sandbox_socket, sizeof(client->sandbox_socket),
-                 "/run/user/%lu/ragent-sandbox-docker.sock", (unsigned long)getuid());
     }
     return client_transport_open(&client->transport, options, ui->interrupted,
         client_ui_progress, ui);
@@ -176,11 +143,6 @@ static void client_destroy(Client *client)
         json_object_put(client->history);
         client->history = NULL;
     }
-    if (client->task_updates != NULL) {
-        json_object_put(client->task_updates);
-        client->task_updates = NULL;
-    }
-    frame_destroy(&client->replacement);
     if (client->workspace >= 0) {
         close(client->workspace);
         client->workspace = -1;
@@ -194,8 +156,6 @@ typedef struct {
     const char *token;
     bool live;
     CommandDetail *detail;
-    const char *command_id;
-    json_object *completed;
 } LocalTask;
 
 static bool task_alive(void *context)
@@ -265,145 +225,6 @@ static void capture_output(void *context, const CommandResult *captured)
     detail->length = captured->output_length;
 }
 
-static int execute_proposals(void *context, const Frame *response);
-
-static bool ask_question(void *context, json_object *policy)
-{
-    LocalTask *task = context;
-    Client *client = task->client;
-    if (client->question_depth >= 4) {
-        puts("追问嵌套已达上限，请先完成当前查证的确认。");
-        return true;
-    }
-    char *question = client_ui_question(client->ui);
-    if (question == NULL) {
-        return false;
-    }
-    size_t length = strlen(question);
-    if (text_is_blank(question, length) || length > 8192) {
-        if (length > 8192) {
-            puts("追问过长，请缩短至8192字节以内。");
-        }
-        free(question);
-        return !*client->ui->interrupted;
-    }
-    if (*client->ui->interrupted || !task_alive(task)) {
-        free(question);
-        return false;
-    }
-    json_object *body = json_object_new_object();
-    json_object_object_add(body, "continuation", json_object_new_string(task->token));
-    json_object_object_add(body, "command_id", json_object_new_string(task->command_id));
-    json_object_object_add(body, "completed", json_object_get(task->completed));
-    json_object *risk = json_object_new_object();
-    json_object_object_add(risk, "level", json_object_get(json_object_object_get(policy, "level")));
-    json_object_object_add(risk, "risks", json_object_get(json_object_object_get(policy, "risks")));
-    json_object_object_add(body, "policy", risk);
-    json_object_object_add(body, "question", json_object_new_string(question));
-    json_object_array_add(client->task_updates, json_object_new_string(question));
-    free(question);
-    int sent = client_transport_send_json(&client->transport,
-        MESSAGE_COMMAND_QUESTION, task->id, body);
-    json_object_put(body);
-    if (sent != 0) {
-        task->live = false;
-        return false;
-    }
-    client->question_parents[client->question_depth++] = task->detail;
-    bool resume = false;
-    client_ui_progress(client->ui, "回答追问");
-    while (!*client->ui->interrupted) {
-        Frame response = {0};
-        if (client_transport_receive(&client->transport, &response,
-                client_ui_animation_enabled()) != 0) {
-            task->live = false;
-            break;
-        }
-        if (response.request_id != task->id || !frame_decoder_empty(&client->transport.decoder)) {
-            frame_destroy(&response);
-            task->live = false;
-            break;
-        }
-        client_ui_clear_wait(client->ui);
-        json_object *replacement = json_parse_object(response.body, response.body_length);
-        bool replacing = replacement != NULL && json_object_get_boolean(
-            json_object_object_get(replacement, "replaces_pending"));
-        if (replacement != NULL) {
-            json_object_put(replacement);
-        }
-        if (replacing && (response.type == MESSAGE_COMMAND_PROPOSAL
-                || response.type == MESSAGE_WHITELIST_PROPOSAL
-                || response.type == MESSAGE_RESPONSE)) {
-            client->replacement = response;
-            memset(&response, 0, sizeof(response));
-            client->replacing = true;
-            task->live = false;
-            puts("已撤销原提案，按新要求重新规划；已完成的修改保留。");
-            break;
-        }
-        if (response.type == MESSAGE_COMMAND_PROPOSAL) {
-            int result = execute_proposals(client, &response);
-            frame_destroy(&response);
-            if (result != 0 || client->replacing) {
-                task->live = false;
-                break;
-            }
-            client_ui_progress(client->ui, "回答追问");
-            continue;
-        }
-        if (response.type == MESSAGE_QUESTION_RESPONSE) {
-            client_status_record(&client->status, &response);
-            json_object *answer = json_parse_object(response.body, response.body_length);
-            json_object *token = answer == NULL ? NULL :
-                json_object_object_get(answer, "continuation");
-            json_object *status = answer == NULL ? NULL : json_object_object_get(answer, "status");
-            bool valid = json_object_is_type(token, json_type_string) &&
-                strcmp(json_object_get_string(token), task->token) == 0 &&
-                json_object_is_type(status, json_type_string);
-            const char *value = valid ? json_object_get_string(status) : "invalid";
-            resume = valid && (strcmp(value, "completed") == 0 || strcmp(value, "failed") == 0);
-            response.type = MESSAGE_RESPONSE;
-            if (!valid) {
-                fputs("追问响应非法，原命令未执行。\n", stderr);
-                task->live = false;
-                resume = false;
-            } else if (strcmp(value, "cancelled") != 0) {
-                client_ui_answer_header(MESSAGE_AGENT_REQUEST);
-                if (client_ui_display_response(client->ui, &response,
-                        MESSAGE_AGENT_REQUEST) < 0) {
-                    task->live = false;
-                    resume = false;
-                }
-            }
-            if (answer != NULL) {
-                json_object_put(answer);
-            }
-        } else if (response.type == MESSAGE_ERROR) {
-            client_status_record(&client->status, &response);
-            client_ui_display_response(client->ui, &response, MESSAGE_AGENT_REQUEST);
-            resume = task_alive(task);
-        } else {
-            task->live = false;
-        }
-        frame_destroy(&response);
-        break;
-    }
-    client_ui_clear_wait(client->ui);
-    client->question_parents[--client->question_depth] = NULL;
-    return resume && !*client->ui->interrupted && !client->cleanup_failed;
-}
-
-static bool original_command_pending(const Client *client, const char *command, const char *cwd)
-{
-    for (unsigned index = 0; index < client->question_depth; ++index) {
-        const CommandDetail *parent = client->question_parents[index];
-        if (strcmp(parent->command, command) == 0 && strcmp(parent->cwd, cwd) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static int execute_whitelist_proposal(Client *client, const Frame *response)
 {
     client_status_record(&client->status, response);
@@ -415,7 +236,7 @@ static int execute_whitelist_proposal(Client *client, const Frame *response)
     json_object *request = json_object_is_type(proposal, json_type_object)
         ? json_object_object_get(proposal, "request") : NULL;
     bool valid = client->local_policy && client->whitelist_supported
-        && client->question_depth == 0 && client->consumed_count < 16
+        && client->consumed_count < 16
         && json_object_is_type(token, json_type_string)
         && json_object_get_string_len(token) == 32
         && strspn(json_object_get_string(token), "0123456789abcdef") == 32
@@ -510,6 +331,21 @@ static int execute_proposals(void *context, const Frame *response)
                 return -1;
             }
         }
+        json_object *resource = NULL;
+        if (json_object_object_get_ex(entry, "read_only_dir", &resource) &&
+            (!json_object_is_type(resource, json_type_string) ||
+             strlen(json_object_get_string(resource)) !=
+                (size_t)json_object_get_string_len(resource) ||
+             json_object_get_string_len(resource) >= 4096)) {
+            json_object_put(body);
+            return -1;
+        }
+        json_object *network = NULL;
+        if (json_object_object_get_ex(entry, "network", &network) &&
+            !json_object_is_type(network, json_type_boolean)) {
+            json_object_put(body);
+            return -1;
+        }
         const char *id = json_object_get_string(json_object_object_get(entry, "id"));
         for (size_t previous = 0; previous < index; ++previous) {
             json_object *other = json_object_array_get_idx(commands, previous);
@@ -527,7 +363,6 @@ static int execute_proposals(void *context, const Frame *response)
         .live = true,
     };
     json_object *results = json_object_new_array();
-    task.completed = results;
     bool cancelled = false;
     bool stopped = false;
     for (size_t index = 0; index < json_object_array_length(commands); ++index) {
@@ -555,12 +390,9 @@ static int execute_proposals(void *context, const Frame *response)
             break;
         }
         task.detail = detail;
-        task.command_id = json_object_get_string(id);
         const char *failure = NULL;
         if (stopped) {
             failure = "先前命令未成功完成，后续命令未执行";
-        } else if (original_command_pending(client, detail->command, detail->cwd)) {
-            failure = "原命令仍在等待确认，不能作为查证命令执行";
         }
         json_object *outcome;
         if (failure != NULL) {
@@ -570,26 +402,16 @@ static int execute_proposals(void *context, const Frame *response)
             json_object_object_add(outcome, "text", json_object_new_string(failure));
         } else {
             outcome = local_command(json_object_get_string(command), client->workspace,
-                json_object_get_string(cwd), client->question_depth > 0,
-                client->require_confirmation,
-                client->observer, client->sandbox_socket,
+                json_object_get_string(cwd),
+                client->require_confirmation, &client->task_grant,
+                json_object_get_boolean(json_object_object_get(entry, "network")),
+                json_object_get_string(json_object_object_get(entry, "read_only_dir")),
+                client->observer,
                 capture_output, task_alive,
-                client->questions_supported ? ask_question : NULL, input_wait,
+                input_wait,
                 task_connected, &task, client->ui->interrupted);
         }
         client_ui_clear_wait(client->ui);
-        if (client->replacing) {
-            json_object_object_add(outcome, "text", json_object_new_string("原提案已撤销，未执行"));
-            detail->result = outcome;
-            json_object_put(results);
-            json_object_put(body);
-            if (client->question_depth == 0) {
-                client->transport.deferred = client->replacement;
-                memset(&client->replacement, 0, sizeof(client->replacement));
-                client->replacing = false;
-            }
-            return 0;
-        }
         json_object_object_add(outcome, "id", json_object_get(id));
         json_object *code = json_object_object_get(outcome, "code");
         if (code != NULL && strcmp(json_object_get_string(code), "CONFIRMATION_REQUIRED") == 0) {
@@ -632,8 +454,8 @@ static int register_workspace(Client *client)
     const char *name = strrchr(client->workspace_name, '/');
     name = name == NULL ? client->workspace_name : name + 1;
     json_object_object_add(body, "name", json_object_new_string(name));
-    json_object_object_add(body, "revisions", json_object_new_boolean(true));
     json_object_object_add(body, "whitelist_management", json_object_new_boolean(true));
+    json_object_object_add(body, "resource_approvals", json_object_new_boolean(true));
     uint64_t id = client->transport.next_request_id++;
     int sent = client_transport_send_json(&client->transport, MESSAGE_SESSION_OPEN, id, body);
     json_object_put(body);
@@ -648,10 +470,6 @@ static int register_workspace(Client *client)
     if (status == 0) {
         client_status_configure(&client->status, &response);
         json_object *capabilities = json_parse_object(response.body, response.body_length);
-        json_object *questions = capabilities == NULL ? NULL :
-            json_object_object_get(capabilities, "questions");
-        client->questions_supported = json_object_is_type(questions, json_type_boolean) &&
-            json_object_get_boolean(questions);
         client->whitelist_supported = json_object_get_boolean(
             json_object_object_get(capabilities, "whitelist_management"));
         if (capabilities != NULL) {
@@ -691,17 +509,6 @@ static void remember_exchange(Client *client, const char *query, const char *ans
         json_object_array_del_idx(client->history, 0, 2);
     }
     json_object *user = history_entry("user", query);
-    size_t count = json_object_array_length(client->task_updates);
-    if (count > 0) {
-        json_object *followups = json_object_new_array();
-        size_t start = count > 4 ? count - 4 : 0;
-        for (size_t index = start; index < count; ++index) {
-            const char *text = json_object_get_string(
-                json_object_array_get_idx(client->task_updates, index));
-            json_object_array_add(followups, history_text(text, 512));
-        }
-        json_object_object_add(user, "followups", followups);
-    }
     json_object_array_add(client->history, user);
     json_object *assistant = history_entry("assistant", answer);
     json_object *actions = json_object_new_array();
@@ -764,16 +571,13 @@ static int client_request(Client *client, MessageType type, const char *query)
     int result = -1;
     if (!client->cleanup_failed) {
         if (type != MESSAGE_PING) {
-            if (client->task_updates != NULL) {
-                json_object_put(client->task_updates);
-            }
-            client->task_updates = json_object_new_array();
             client->task_remembered = false;
             ++client->task_number;
             client->task_detail_count = 0;
         }
         client->current_query = query;
         client->consumed_count = 0;
+        client->task_grant = false;
         Frame response = {0};
         if (client_transport_exchange(&client->transport, type, query,
                 client->history, client_ui_animation_enabled(),
@@ -859,7 +663,7 @@ int client_whitelist_command(Client *client, const ClientOptions *options,
              "safe_commands         内置只读校验通过后在宿主机执行；"
              "自定义精确规则在无网络容器中执行。\n"
              "conditional_commands  完整参数匹配且通过校验后，在无网络容器中执行。\n"
-             "dangerous_commands    每次执行都须确认，只填写程序名。\n"
+             "dangerous_commands    逐项确认模式下每次询问，只填写程序名。\n"
              "forbidden_commands    直接拦截，只填写程序名。\n"
              "\n"
              "示例：/rules add conditional_commands touch notes.txt\n"

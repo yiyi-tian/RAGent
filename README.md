@@ -22,7 +22,7 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
    bash scripts/start.sh --deploy
    ```
 
-3. 另开终端安装客户端。脚本创建 rootless Docker 命令环境，构建命令镜像，并安装客户端、
+3. 另开终端安装客户端。脚本创建 rootless Podman 命令环境，构建命令镜像，并安装客户端、
    配置 Bash 的 `PATH`。
 
    ```bash
@@ -59,6 +59,7 @@ sudo 和 `systemctl --user` 的普通用户。以下部署命令从项目根目�
 - 交互终端收到完整回答后会快速逐段显示正文。按 Ctrl+C 可立即显示剩余内容。
 - `/docs help` 查看同机文档库管理。示例配置使用 `ragent_workspace_docs`。
 - `/rules help` 查看命令规则，`/details help` 查看执行记录用法，`/status` 查看会话状态。
+- 输入 `/permissions` 切换本次会话的执行权限，再次输入恢复逐项确认。
 - 单次请求可用 `ragent --query '如何列出隐藏文件？'`。
 
 ## 开发与测试

@@ -692,11 +692,12 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         if (command_length == strlen("/permissions") &&
             memcmp(line + command_start, "/permissions", command_length) == 0) {
             if (argument_length == 4 && memcmp(argument, "help", 4) == 0) {
-                puts("/permissions 切换普通容器命令的逐项确认 / 自动执行，仅在本次会话生效。\n"
+                puts("/permissions 切换命令的逐项确认 / 自动执行，仅在本次会话生效。\n"
                      "启动时默认逐项确认。只读观察和精确匹配的放行规则直接执行，"
-                     "危险规则和配置变更始终确认，禁止规则直接拦截。\n"
-                     "确认时输入 y/yes/是执行，输入 n/no/否或空行取消。"
-                     "支持追问时可输入 ?。");
+                     "禁止规则直接拦截，修改规则须独立确认。\n"
+                     "普通命令默认断网。自动模式免确认执行危险命令及通过校验的联网、外部读取和只读挂载请求。\n"
+                     "普通断网命令可输入 task，授权本任务后续编辑和运行。\n"
+                     "确认时输入 y/yes/是执行，输入 n/no/否或空行取消。");
             } else if (argument_length == 0) {
                 bool required = client_toggle_permissions(client);
                 puts(required ? "当前执行权限：逐项确认（本次会话有效）" :
@@ -740,27 +741,6 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
         editing_ui = NULL;
     }
     return input_status;
-}
-
-char *client_ui_question(ClientUI *ui)
-{
-    ClientUI *previous = editing_ui;
-    rl_hook_func_t *event = rl_event_hook;
-    rl_hook_func_t *input = rl_pre_input_hook;
-    int signals = rl_catch_signals;
-    editing_ui = ui;
-    rl_catch_signals = 0;
-    rl_event_hook = input_event;
-    rl_pre_input_hook = configure_input;
-    rl_initialize();
-    client_ui_input_wait(ui, true);
-    char *question = readline("\n追问> ");
-    client_ui_input_wait(ui, false);
-    rl_event_hook = event;
-    rl_pre_input_hook = input;
-    rl_catch_signals = signals;
-    editing_ui = previous;
-    return question;
 }
 
 bool client_ui_animation_enabled(void)
