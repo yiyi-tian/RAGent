@@ -350,7 +350,7 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("TEST-SECRET-SENTINEL", output + errors)
 
     @unittest.skipUnless(os.environ.get("RAGENT_TEST_SANDBOX"), "显式启用容器验证")
-    async def test_task_approval_does_not_grant_network(self):
+    async def test_each_command_requires_its_own_confirmation(self):
         calls = [
             {"name": "run_command", "args": {"command": "touch first"}, "id": "first"},
             {"name": "run_command", "args": {"command": "touch second"}, "id": "second"},
@@ -360,9 +360,11 @@ class TaskTransportTests(unittest.IsolatedAsyncioTestCase):
         proposal = AIMessage(content="", tool_calls=calls)
         with patch.object(self.model, "ainvoke", AsyncMock(return_value=proposal)):
             output = await self.interactive_client(
-                "touch first", [("是否执行？", "task"), ("整个容器联网", "n")]
+                "touch first",
+                [("是否执行？[y/N]", reply) for reply in ("task", "y", "y", "n")],
             )
-        self.assertEqual(output.count("是否执行？"), 2)
+        self.assertEqual(output.count("是否执行？"), 4)
+        self.assertIn("请输入y/yes/是或n/no/否", output)
         root = Path(self.directory.name)
         self.assertTrue((root / "first").exists())
         self.assertTrue((root / "second").exists())

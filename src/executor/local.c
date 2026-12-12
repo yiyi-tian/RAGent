@@ -106,7 +106,6 @@ typedef struct {
     const char *command;
     json_object *policy;
     bool management;
-    bool *task_grant;
     LocalInputWait input_wait;
     void *context;
     int64_t deadline;
@@ -204,9 +203,6 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
         if (approval->management) {
             prompt = "是否修改白名单？[y/N]（输入后按回车） ";
         }
-        if (approval->task_grant != NULL) {
-            prompt = "是否执行？[y/N/task]（task 授权本任务后续断网容器编辑和运行） ";
-        }
         fputs(prompt, stderr);
         if (fflush(stderr) != 0) {
             return false;
@@ -234,10 +230,6 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
                 start[index] = (char)tolower((unsigned char)start[index]);
             }
         }
-        if (approval->task_grant != NULL && strcmp(start, "task") == 0) {
-            *approval->task_grant = true;
-            return true;
-        }
         if (strcmp(start, "y") == 0 || strcmp(start, "yes") == 0 || strcmp(start, "是") == 0) {
             return true;
         }
@@ -245,11 +237,7 @@ static bool confirm(const CommandApproval *approval, const volatile sig_atomic_t
             || strcmp(start, "否") == 0) {
             return false;
         }
-        if (approval->task_grant != NULL) {
-            fputs("请输入y/yes/是执行一次，task 授权本任务，或 n/no/否取消。\n", stderr);
-        } else {
-            fputs("请输入y/yes/是或n/no/否。\n", stderr);
-        }
+        fputs("请输入y/yes/是或n/no/否。\n", stderr);
     }
     return false;
 }
@@ -316,7 +304,7 @@ static int execution_slot(
 }
 
 json_object *local_command(const char *command, int workspace, const char *cwd,
-    bool require_confirmation, bool *task_grant, bool network_requested,
+    bool require_confirmation, bool network_requested,
     const char *resource,
     const char *observer, LocalCommandOutput output, LocalTaskReady ready,
     LocalInputWait input_wait,
@@ -385,7 +373,7 @@ json_object *local_command(const char *command, int workspace, const char *cwd,
     bool network = network_requested;
     bool expanded = external || network || mount_directory;
     bool needs_confirmation = require_confirmation &&
-        (expanded || forced || (!*task_grant && level != 1 && !exact));
+        (expanded || forced || (level != 1 && !exact));
     char image[72];
     if (needs_confirmation && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) {
         early_result = result("cancelled", "需要交互确认，命令未执行", "none");
@@ -398,7 +386,6 @@ json_object *local_command(const char *command, int workspace, const char *cwd,
     }
     CommandApproval approval = {
         .command = command,
-        .task_grant = !expanded && !forced ? task_grant : NULL,
         .policy = policy,
         .input_wait = input_wait,
         .context = context,

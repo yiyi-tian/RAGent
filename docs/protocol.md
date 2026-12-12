@@ -234,7 +234,6 @@ commands为1至4项；id非空且至多128字节，command非空且至多16384�
 宿主机观察及精确放行均不获得容器网络权限。客户端以 `resource_approvals: true`
 登记能力；服务端仅向已声明能力的客户端交付带资源申请的命令。
 旧客户端沿用其原有容器网络行为，部署默认断网策略需更新客户端。
-`task` 只授权本任务后续普通断网容器执行，该授权不通过协议传输。
 
 完成后COMMAND_RESULT携带同一continuation及按提案顺序的results；每项含id、status
 （success/failed/cancelled）、text（最多64 KiB）、effect（none/committed/unknown）。

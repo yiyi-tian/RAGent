@@ -19,7 +19,6 @@ struct Client {
     ClientStatus status;
     bool local_policy;
     bool require_confirmation;
-    bool task_grant;
     bool cleanup_failed;
     bool approval_required;
     bool whitelist_supported;
@@ -403,7 +402,7 @@ static int execute_proposals(void *context, const Frame *response)
         } else {
             outcome = local_command(json_object_get_string(command), client->workspace,
                 json_object_get_string(cwd),
-                client->require_confirmation, &client->task_grant,
+                client->require_confirmation,
                 json_object_get_boolean(json_object_object_get(entry, "network")),
                 json_object_get_string(json_object_object_get(entry, "read_only_dir")),
                 client->observer,
@@ -577,7 +576,6 @@ static int client_request(Client *client, MessageType type, const char *query)
         }
         client->current_query = query;
         client->consumed_count = 0;
-        client->task_grant = false;
         Frame response = {0};
         if (client_transport_exchange(&client->transport, type, query,
                 client->history, client_ui_animation_enabled(),

@@ -696,7 +696,6 @@ int client_ui_repl(Client *client, const ClientOptions *options, ClientUI *ui,
                      "启动时默认逐项确认。只读观察和精确匹配的放行规则直接执行，"
                      "禁止规则直接拦截，修改规则须独立确认。\n"
                      "普通命令默认断网。自动模式免确认执行危险命令及通过校验的联网、外部读取和只读挂载请求。\n"
-                     "普通断网命令可输入 task，授权本任务后续编辑和运行。\n"
                      "确认时输入 y/yes/是执行，输入 n/no/否或空行取消。");
             } else if (argument_length == 0) {
                 bool required = client_toggle_permissions(client);
